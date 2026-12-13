@@ -9,6 +9,7 @@ export type PlatformTab =
   | 'agents'
   | 'tools'
   | 'monitor'
+  | 'guardian'
   | 'delegations'
   | 'provenance'
   | 'policies'

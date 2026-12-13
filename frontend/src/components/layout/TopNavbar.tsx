@@ -26,6 +26,7 @@ const tabMetaMap: Record<ActiveTabId, TabMeta> = {
   agents: { title: 'Agent Registry', category: 'Main' },
   tools: { title: 'Tool Registry', category: 'Main' },
   monitor: { title: 'Live Monitoring', category: 'Main' },
+  guardian: { title: 'Live Guardian Proxy & Rails', category: 'Security' },
   delegations: { title: 'Delegation Graph', category: 'Security' },
   provenance: { title: 'Provenance Explorer', category: 'Security' },
   policies: { title: 'Security Policies', category: 'Security' },

@@ -69,6 +69,7 @@ export const GlobalSearchModal: React.FC = () => {
     { id: 'nav-agents', title: 'Agent Registry', subtitle: 'Manage AI agent identities & credentials', category: 'NAVIGATION', icon: Bot, tab: 'agents' },
     { id: 'nav-tools', title: 'Protected Tool Registry', subtitle: 'Sandbox boundaries & execution testing', category: 'NAVIGATION', icon: Wrench, tab: 'tools' },
     { id: 'nav-monitor', title: 'Live Monitoring', subtitle: 'Real-time gateway interception stream', category: 'NAVIGATION', icon: Activity, tab: 'monitor' },
+    { id: 'nav-guardian', title: 'Live Guardian Proxy & Rails', subtitle: '5-stage inline guardrails & YAML policy', category: 'NAVIGATION', icon: ShieldCheck, tab: 'guardian' },
     { id: 'nav-delegation', title: 'Delegation Graph', subtitle: 'Interactive agent delegation tree', category: 'NAVIGATION', icon: GitFork, tab: 'delegations' },
     { id: 'nav-provenance', title: 'Data Provenance Explorer', subtitle: 'Origin tracking & data lineage', category: 'NAVIGATION', icon: Network, tab: 'provenance' },
     { id: 'nav-policies', title: 'Security Policies', subtitle: 'Deterministic policy rules & simulation', category: 'NAVIGATION', icon: ShieldCheck, tab: 'policies' },
