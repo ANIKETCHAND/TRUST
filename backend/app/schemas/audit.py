@@ -23,6 +23,7 @@ class AuditEventResponse(BaseModel):
     error_message: Optional[str] = None
     previous_hash: Optional[str] = None
     hmac_signature: Optional[str] = None
+    is_simulated: bool = False
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)

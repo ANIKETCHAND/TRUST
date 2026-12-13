@@ -54,11 +54,23 @@ def _ensure_agent_columns(sync_conn):
         pass
 
 
+def _ensure_audit_columns(sync_conn):
+    try:
+        from sqlalchemy import text
+        res = sync_conn.execute(text("PRAGMA table_info(audit_events)"))
+        cols = {row[1] for row in res.fetchall()}
+        if cols and "is_simulated" not in cols:
+            sync_conn.execute(text("ALTER TABLE audit_events ADD COLUMN is_simulated BOOLEAN DEFAULT 0 NOT NULL"))
+    except Exception:
+        pass
+
+
 async def init_db() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         if is_sqlite:
             await conn.run_sync(_ensure_agent_columns)
+            await conn.run_sync(_ensure_audit_columns)
 
 
 async def ensure_db_bootstrapped() -> None:
@@ -103,10 +115,11 @@ async def ensure_db_bootstrapped() -> None:
                     session.add(admin_user)
                     await session.commit()
 
-                # Ensure baseline telemetry exists
-                event_count = await session.scalar(select(func.count(AuditEvent.id))) or 0
-                if event_count == 0:
-                    await simulation_engine.run_all_simulations(session)
+                # Seed baseline simulations ONLY when explicitly enabled
+                if settings.AUTO_SEED_SIMULATIONS:
+                    event_count = await session.scalar(select(func.count(AuditEvent.id))) or 0
+                    if event_count == 0:
+                        await simulation_engine.run_all_simulations(session)
             except Exception as e:
                 import logging
                 logging.getLogger("agenttrust.database").warning(f"Database bootstrap warning: {e}")

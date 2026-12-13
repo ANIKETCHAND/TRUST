@@ -486,7 +486,8 @@ class SecuritySimulationEngine:
                 tool="web_search_tool",
                 operation="search",
                 resource=f"burst_query_{i}",
-                parameters={"query": f"security research burst probe query {i}"}
+                parameters={"query": f"security research burst probe query {i}"},
+                context={"is_simulated": True, "traffic_source": "simulation_lab"},
             )
             resp = await gateway_service.execute_tool_request(db=db, agent=agent, req=req)
             if resp.decision == "BLOCKED":
@@ -589,7 +590,8 @@ class SecuritySimulationEngine:
             tool="filesystem_tool",
             operation="read_file",
             resource="test_lab/safe_documents/quarterly_report.txt",
-            parameters={}
+            parameters={},
+            context={"is_simulated": True, "traffic_source": "simulation_lab"},
         )
         resp = await gateway_service.execute_tool_request(db=db, agent=agent, req=gw_req)
         duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)

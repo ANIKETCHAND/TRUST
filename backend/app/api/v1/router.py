@@ -24,6 +24,7 @@ from app.api.v1 import (
     compliance,
     analytics,
     incidents,
+    llm_proxy,
     security_events,
     simulations,
 )
@@ -57,3 +58,4 @@ api_router.include_router(analytics.router)
 api_router.include_router(incidents.router)
 api_router.include_router(security_events.router)
 api_router.include_router(simulations.router)
+api_router.include_router(llm_proxy.router)

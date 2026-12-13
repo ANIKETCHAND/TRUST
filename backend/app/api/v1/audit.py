@@ -31,11 +31,14 @@ async def list_audit_events(
     agent_id: Optional[str] = Query(None),
     tool_name: Optional[str] = Query(None),
     decision: Optional[PolicyDecision] = Query(None),
+    include_simulated: bool = Query(True, description="Include simulation_lab events"),
     limit: int = Query(50, ge=1, le=500),
     db: AsyncSession = Depends(get_db)
 ):
     """Retrieves immutable audit logs for security inspections."""
     query = select(AuditEvent)
+    if not include_simulated:
+        query = query.where(AuditEvent.is_simulated == False)  # noqa: E712
     if agent_id:
         query = query.where(AuditEvent.agent_id == agent_id)
     if tool_name:

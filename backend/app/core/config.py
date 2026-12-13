@@ -66,6 +66,23 @@ class Settings(BaseSettings):
     # Redis Centralized State & Cache Store (for multi-worker deployment)
     REDIS_URL: Optional[str] = None
 
+    # Simulation & Telemetry Separation
+    AUTO_SEED_SIMULATIONS: bool = False
+
+    # Persistent Session Taint & Guardian Proxy Configuration
+    SESSION_TAINT_TTL_SECONDS: int = 1800
+    GUARDRAILS_CONFIG_PATH: Optional[str] = None
+    LLM_PROXY_TIMEOUT_SECONDS: float = 30.0
+    UPSTREAM_LLM_PROVIDER: Optional[str] = None
+    UPSTREAM_LLM_BASE_URL: Optional[str] = None
+    UPSTREAM_LLM_MODEL: Optional[str] = None
+    UPSTREAM_LLM_API_KEY: Optional[str] = None
+    OPENAI_API_KEY: Optional[str] = None
+    GEMINI_API_KEY: Optional[str] = None
+    ANTHROPIC_API_KEY: Optional[str] = None
+    GROQ_API_KEY: Optional[str] = None
+    OLLAMA_BASE_URL: Optional[str] = None
+
 
     # File Scanning Engine (ClamAV / YARA)
     CLAMAV_ENABLED: bool = False

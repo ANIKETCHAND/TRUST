@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional
+from typing import Optional
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,17 +16,23 @@ async def get_security_events(
     agent_id: Optional[str] = Query(None, description="Filter by agent ID"),
     decision: Optional[str] = Query(None, description="Filter by ALLOWED or BLOCKED"),
     tool_name: Optional[str] = Query(None, description="Filter by tool name"),
+    include_simulated: bool = Query(True, description="Include simulation_lab events"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[User] = Depends(get_current_user_optional)
+    current_user: Optional[User] = Depends(get_current_user_optional),
 ):
     """
     Returns unified real-time stream of intercepted tool calls, security decisions,
-    policy enforcement actions, and DLP inspection outcomes.
+    policy enforcement actions, and DLP inspection outcomes, with explicit
+    is_simulated / traffic_source separation.
     """
     query = select(AuditEvent)
     count_query = select(func.count(AuditEvent.id))
+
+    if not include_simulated:
+        query = query.where(AuditEvent.is_simulated == False)  # noqa: E712
+        count_query = count_query.where(AuditEvent.is_simulated == False)  # noqa: E712
 
     if agent_id:
         query = query.where(AuditEvent.agent_id == agent_id)
@@ -43,12 +49,17 @@ async def get_security_events(
         count_query = count_query.where(AuditEvent.tool_name == tool_name)
 
     total = await db.scalar(count_query) or 0
+    live_total = await db.scalar(select(func.count(AuditEvent.id)).where(AuditEvent.is_simulated == False)) or 0  # noqa: E712
+    simulated_total = await db.scalar(select(func.count(AuditEvent.id)).where(AuditEvent.is_simulated == True)) or 0  # noqa: E712
+
     query = query.order_by(AuditEvent.created_at.desc()).offset(offset).limit(limit)
     res = await db.execute(query)
     events = res.scalars().all()
 
     return {
         "total": total,
+        "live_total": live_total,
+        "simulated_total": simulated_total,
         "count": len(events),
         "limit": limit,
         "offset": offset,
@@ -66,8 +77,12 @@ async def get_security_events(
                 "decision_reason": ev.decision_reason,
                 "execution_status": ev.execution_status.value,
                 "execution_duration_ms": ev.execution_duration_ms,
-                "context_metadata": ev.context_metadata
+                "is_simulated": bool(ev.is_simulated),
+                "traffic_source": (ev.context_metadata or {}).get(
+                    "traffic_source", "simulation_lab" if ev.is_simulated else "live_gateway"
+                ),
+                "context_metadata": ev.context_metadata,
             }
             for ev in events
-        ]
+        ],
     }

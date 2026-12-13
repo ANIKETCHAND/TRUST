@@ -57,9 +57,25 @@ class AuditService:
         provenance_id: Optional[str] = None,
         context_metadata: Optional[Dict[str, Any]] = None,
         error_message: Optional[str] = None,
-        tenant_id: str = "default_tenant"
+        tenant_id: str = "default_tenant",
+        is_simulated: Optional[bool] = None,
     ) -> AuditEvent:
         clean_context = self._sanitize_metadata(context_metadata or {})
+        if is_simulated is None:
+            if "is_simulated" in clean_context:
+                resolved_is_simulated = bool(clean_context["is_simulated"])
+            elif clean_context.get("traffic_source") == "simulation_lab" or clean_context.get("invoker") == "crossx_test_runner":
+                resolved_is_simulated = True
+            elif agent_id == "crossx-sec-test-agent" and clean_context.get("traffic_source") not in ("live_guardian_proxy", "live_gateway"):
+                resolved_is_simulated = True
+            else:
+                resolved_is_simulated = False
+        else:
+            resolved_is_simulated = bool(is_simulated)
+
+        if "traffic_source" not in clean_context:
+            clean_context["traffic_source"] = "simulation_lab" if resolved_is_simulated else "live_gateway"
+
         event_id = str(uuid.uuid4())
 
         # Retrieve hash of the most recent audit event for chaining
@@ -99,7 +115,8 @@ class AuditService:
             context_metadata=clean_context,
             error_message=error_message,
             previous_hash=prev_hash,
-            hmac_signature=signature
+            hmac_signature=signature,
+            is_simulated=resolved_is_simulated,
         )
         db.add(event)
         await db.flush()
@@ -123,7 +140,9 @@ class AuditService:
                     "reason": decision_reason,
                     "agent_name": agent_name or agent_id,
                     "client_ip": clean_context.get("client_ip", "127.0.0.1"),
-                    "correlation_id": clean_context.get("correlation_id", request_id)
+                    "correlation_id": clean_context.get("correlation_id", request_id),
+                    "is_simulated": resolved_is_simulated,
+                    "traffic_source": clean_context.get("traffic_source"),
                 }
             )
             db.add(incident)

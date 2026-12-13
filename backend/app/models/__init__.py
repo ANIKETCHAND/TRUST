@@ -7,6 +7,7 @@ from app.models.delegation import Delegation, DelegationStatus
 from app.models.policy import Policy, PolicyVersion, PolicyEffectDefault
 from app.models.provenance import ProvenanceNode, ProvenanceEdge, NodeType, TrustLevel, EdgeType
 from app.models.audit import AuditEvent, PolicyDecision, ExecutionStatus
+from app.models.session_security import SessionSecurityState
 from app.models.incident import SecurityIncident, IncidentSeverity, IncidentStatus, RevocationRecord
 from app.models.endpoint import (
     EndpointDevice,
@@ -43,6 +44,7 @@ __all__ = [
     "AuditEvent",
     "PolicyDecision",
     "ExecutionStatus",
+    "SessionSecurityState",
     "SecurityIncident",
     "IncidentSeverity",
     "IncidentStatus",
