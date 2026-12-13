@@ -92,15 +92,28 @@ class LLMProxyService:
             return base
 
     def update_guardrails_config(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        # Persist flat runtime overrides (topic_rules, thresholds, etc.) so they are never dropped
+        for key in (
+            "topic_rules",
+            "perplexity_threshold",
+            "prefix_suffix_perplexity_threshold",
+            "pii_masking_strategy",
+            "self_check_judge",
+        ):
+            if key in updates:
+                self._runtime_config_override[key] = updates[key]
+
         try:
             from app.guardrails import config_loader  # type: ignore
 
             if hasattr(config_loader, "update_active_config"):
-                updated = config_loader.update_active_config(updates)
-                return updated.model_dump() if hasattr(updated, "model_dump") else dict(updated)
+                config_loader.update_active_config(updates)
         except ImportError:
-            pass
-        self._runtime_config_override.update(updates)
+            self._runtime_config_override.update(updates)
+        except Exception as exc:
+            logger.warning(f"Config loader update warning (keeping runtime override): {exc}")
+            self._runtime_config_override.update(updates)
+
         return self.get_guardrails_config()
 
     @staticmethod
@@ -491,7 +504,14 @@ class LLMProxyService:
         if "dialog" in rail_types and (not blocked_by_rail or not req.enforce):
             cfg = self.get_guardrails_config()
             topic_rules = cfg.get("topic_rules") or {}
-            blocked_topics = [t.lower() for t in (topic_rules.get("blocked_topics") or [])]
+            dialog_cfg = (cfg.get("rails") or {}).get("dialog") or {}
+            blocked_topics = [
+                t.lower()
+                for t in (
+                    list(topic_rules.get("blocked_topics") or [])
+                    + list(dialog_cfg.get("blocked_topics") or [])
+                )
+            ]
             topic_hit = next((t for t in blocked_topics if t and t in combined_prompt.lower()), None)
             if not topic_hit and hasattr(dialog_rails, "evaluate_topic") and combined_prompt:
                 try:
