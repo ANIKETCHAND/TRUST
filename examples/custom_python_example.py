@@ -24,11 +24,28 @@ class FinancialResearchAgent:
         return f"Contents of financial record {file_path}"
 
 
+def _register_with_operator_jwt(endpoint: str, name: str, role: str, agent_type: str) -> tuple[str, str]:
+    jwt_token = os.getenv("CROSSX_JWT", "").strip()
+    if not jwt_token:
+        auth_client = CrossXClient(endpoint=endpoint)
+        tok = auth_client._request(
+            "POST",
+            "/api/v1/auth/login",
+            {"username": os.getenv("CROSSX_USERNAME", "admin"), "password": os.getenv("CROSSX_PASSWORD", "admin123")},
+        )
+        jwt_token = tok["access_token"]
+    admin_client = CrossXClient(endpoint=endpoint, api_key=jwt_token)
+    reg = admin_client.register_agent(name=name, role=role, agent_type=agent_type)
+    return reg["agent"]["id"], reg["raw_api_key"]
+
+
 def main():
     endpoint = os.getenv("CROSSX_ENDPOINT", "http://localhost:8000")
-    crossx = CrossXClient(endpoint=endpoint, api_key=os.getenv("CROSSX_API_KEY", ""))
-    if not crossx.api_key:
-        crossx.register_agent(name="Financial Research Agent", role="analyst", agent_type="custom_python")
+    api_key = os.getenv("CROSSX_API_KEY", "").strip()
+    agent_id = None
+    if not api_key:
+        agent_id, api_key = _register_with_operator_jwt(endpoint, "Financial Research Agent", "analyst", "custom_python")
+    crossx = CrossXClient(endpoint=endpoint, api_key=api_key, agent_id=agent_id)
 
     raw_agent = FinancialResearchAgent()
     agent = crossx.protect(

@@ -11,13 +11,28 @@ from crossx import CrossXClient, CrossXBlockedError, CrossXSecurityError
 from crossx.adapters import CrossXOpenAIProxy
 
 
+def _register_with_operator_jwt(endpoint: str, name: str, role: str, agent_type: str) -> tuple[str, str]:
+    jwt_token = os.getenv("CROSSX_JWT", "").strip()
+    if not jwt_token:
+        auth_client = CrossXClient(endpoint=endpoint)
+        tok = auth_client._request(
+            "POST",
+            "/api/v1/auth/login",
+            {"username": os.getenv("CROSSX_USERNAME", "admin"), "password": os.getenv("CROSSX_PASSWORD", "admin123")},
+        )
+        jwt_token = tok["access_token"]
+    admin_client = CrossXClient(endpoint=endpoint, api_key=jwt_token)
+    reg = admin_client.register_agent(name=name, role=role, agent_type=agent_type)
+    return reg["agent"]["id"], reg["raw_api_key"]
+
+
 def main():
     endpoint = os.getenv("CROSSX_ENDPOINT", "http://localhost:8000")
-    crossx = CrossXClient(endpoint=endpoint, api_key=os.getenv("CROSSX_API_KEY", ""))
-
-    if not crossx.api_key:
-        reg = crossx.register_agent(name="OpenAI-Guardian-Demo", role="llm_proxy", agent_type="openai")
-        print(f"Registered OpenAI proxy agent: {reg.get('agent', {}).get('id')}")
+    api_key = os.getenv("CROSSX_API_KEY", "").strip()
+    if not api_key:
+        agent_id, api_key = _register_with_operator_jwt(endpoint, "OpenAI-Guardian-Demo", "llm_proxy", "openai")
+        print(f"Registered OpenAI proxy agent: {agent_id}")
+    crossx = CrossXClient(endpoint=endpoint, api_key=api_key)
 
     proxy = CrossXOpenAIProxy(client=crossx)
     print("CrossXOpenAIProxy configured (fail-closed).")

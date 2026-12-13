@@ -143,18 +143,62 @@ class DemoLocalLLM:
     chat = _Chat()
 
 
-def provision_demo_agent(client: CrossXClient) -> str:
-    """Registers an ephemeral agent and grants least-privilege permissions for benign calls."""
-    reg = client.register_agent(
+def _obtain_operator_jwt(endpoint: str) -> str:
+    """Obtains an operator JWT via CROSSX_JWT or /api/v1/auth/login (with /register fallback)."""
+    env_jwt = os.getenv("CROSSX_JWT", "").strip()
+    if env_jwt:
+        return env_jwt
+
+    auth_client = CrossXClient(endpoint=endpoint)
+    username = os.getenv("CROSSX_USERNAME", "admin")
+    password = os.getenv("CROSSX_PASSWORD", "admin123")
+    try:
+        tok = auth_client._request("POST", "/api/v1/auth/login", {"username": username, "password": password})
+        if tok.get("access_token"):
+            return tok["access_token"]
+    except CrossXSecurityError:
+        pass
+
+    # Fallback: register an operator account and log in (for fresh non-seeded instances)
+    reg_user = f"guardian_op_{os.getpid()}"
+    reg_pass = os.getenv("CROSSX_PASSWORD", "GuardianOp!2026")
+    try:
+        auth_client._request(
+            "POST",
+            "/api/v1/auth/register",
+            {
+                "username": reg_user,
+                "email": f"{reg_user}@crossx.local",
+                "password": reg_pass,
+                "role": "operator",
+            },
+        )
+    except CrossXSecurityError:
+        pass
+    tok = auth_client._request("POST", "/api/v1/auth/login", {"username": reg_user, "password": reg_pass})
+    return tok["access_token"]
+
+
+def provision_demo_agent(endpoint: str) -> tuple[str, str]:
+    """
+    Authenticates as an operator (JWT), registers an ephemeral agent, and grants
+    least-privilege permissions for benign calls. Returns (agent_id, raw_api_key).
+    """
+    jwt_token = _obtain_operator_jwt(endpoint)
+    admin_client = CrossXClient(endpoint=endpoint, api_key=jwt_token)
+
+    reg = admin_client.register_agent(
         name="Real-Guardian-Prototype-Agent",
         role="enterprise_analyst",
         agent_type="openai",
         environment="production",
     )
     agent_id = reg["agent"]["id"]
+    raw_api_key = reg["raw_api_key"]
 
-    # Grant narrow read-only DB permission for benign scenario
-    client._request(
+    # Restore operator JWT before calling /api/v1/permissions (register_agent switches client.api_key to agent key)
+    admin_client.api_key = jwt_token
+    admin_client._request(
         "POST",
         "/api/v1/permissions",
         {
@@ -166,7 +210,7 @@ def provision_demo_agent(client: CrossXClient) -> str:
             "priority": 10,
         },
     )
-    return agent_id
+    return agent_id, raw_api_key
 
 
 def demo_tool_executor(tool_name: str, args: Dict[str, Any]) -> str:
@@ -177,14 +221,14 @@ def demo_tool_executor(tool_name: str, args: Dict[str, Any]) -> str:
 
 def run_prototype(endpoint: str) -> int:
     print(f"=== CrossX Live AI Agent Guardian Prototype ({endpoint}) ===")
-    client = CrossXClient(endpoint=endpoint, api_key=os.getenv("CROSSX_API_KEY", ""))
+    api_key = os.getenv("CROSSX_API_KEY", "").strip()
+    if not api_key:
+        agent_id, api_key = provision_demo_agent(endpoint)
+        print(f"[Provisioned] Ephemeral agent_id={agent_id}")
 
+    client = CrossXClient(endpoint=endpoint, api_key=api_key)
     health = client.validate_connection()
     print(f"[Connected] Platform={health['platform']} Status={health['status']}")
-
-    if not client.api_key:
-        agent_id = provision_demo_agent(client)
-        print(f"[Provisioned] Ephemeral agent_id={agent_id}")
 
     proxy = CrossXOpenAIProxy(client=client, openai_client=DemoLocalLLM())
     failures = 0
