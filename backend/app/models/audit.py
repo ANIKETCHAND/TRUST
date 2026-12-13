@@ -53,3 +53,6 @@ class AuditEvent(TimeStampedModel):
     # Cryptographic Audit Hash Chain (HMAC-SHA256)
     previous_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     hmac_signature: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+
+    # Telemetry Origin Separation (Live Guardian vs Simulation Lab)
+    is_simulated: Mapped[bool] = mapped_column(default=False, index=True, nullable=False)

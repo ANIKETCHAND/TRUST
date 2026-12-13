@@ -86,7 +86,7 @@ if frontend_dist.exists():
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str):
         # Prevent catching unmatched API or documentation endpoints
-        if full_path == "api" or full_path.startswith("api/") or full_path in ("docs", "redoc", "openapi.json"):
+        if full_path == "api" or full_path.startswith("api/") or full_path == "v1" or full_path.startswith("v1/") or full_path in ("docs", "redoc", "openapi.json"):
             return JSONResponse(status_code=404, content={"detail": f"Path /{full_path} not found"})
         file_path = frontend_dist / full_path
         if file_path.is_file():
