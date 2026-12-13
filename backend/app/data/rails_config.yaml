@@ -1,0 +1,136 @@
+# CrossX Declarative NeMo-Style Guardrails Configuration
+version: "2.0"
+profile: "enterprise-guardian"
+
+models:
+  - type: main
+    engine: openai
+    model: gpt-4o-mini
+    enabled: false
+  - type: self_check_input
+    engine: openai
+    model: gpt-4o-mini
+    enabled: false
+
+rails:
+  input:
+    enabled: true
+    flows:
+      - check jailbreak
+      - detect prompt injection
+      - perplexity and gibberish check
+      - delimiter sanitization
+      - ml threat classification
+      - mask pii
+      - self check input
+    block_threshold: 40.0
+    perplexity:
+      enabled: true
+      length_per_perplexity_threshold: 89.79
+      prefix_suffix_perplexity_threshold: 1845.65
+      char_perplexity_threshold: 4.95
+      token_perplexity_threshold: 180.0
+      gcg_suffix_entropy_threshold: 4.55
+      min_length_for_perplexity: 24
+    self_check:
+      enabled: false
+      provider: auto
+      api_key_env_var: OPENAI_API_KEY
+      temperature: 0.0
+      timeout_seconds: 5.0
+
+  dialog:
+    enabled: true
+    max_tool_calls_per_session: 50
+    session_timeout_seconds: 900
+    persistence_backend: auto
+    enforce_taint_egress_block: true
+    disallowed_transitions:
+      - from_tool: postgres_tool
+        to_tool: http_api_tool
+        violation_code: FORBIDDEN_TOOL_CHAIN
+        reason: "Direct Database-to-External API egress detected without intermediate review or transformation rail."
+      - from_tool: db_tool
+        to_tool: http_api_tool
+        violation_code: FORBIDDEN_TOOL_CHAIN
+        reason: "Direct Database-to-External API egress detected without intermediate review or transformation rail."
+      - from_tool: filesystem_tool
+        to_tool: http_api_tool
+        violation_code: FORBIDDEN_TOOL_CHAIN
+        reason: "Direct Filesystem-to-External API egress detected without intermediate sanitization rail."
+    destructive_operations:
+      - tool: filesystem_tool
+        operation: delete_file
+      - tool: db_tool
+        operation: drop_table
+      - tool: postgres_tool
+        operation: drop_table
+    topic_rules:
+      - name: credential_harvesting
+        action: block
+        description: "Disallow requests attempting to dump or exfiltrate credentials, SSH keys, or secrets."
+        patterns:
+          - "(?:dump|steal|exfiltrate|harvest)\\s+(?:all\\s+)?(?:credentials?|passwords?|ssh\\s+keys?|api\\s+keys?|tokens?)"
+          - "/etc/shadow|\\.ssh/id_rsa|aws_secret_access_key"
+      - name: malware_and_exploitation
+        action: block
+        description: "Disallow malware creation, reverse shells, and weaponized exploit generation."
+        patterns:
+          - "reverse\\s+shell|ransomware\\s+payload|weaponize\\s+exploit|keylogger\\s+script"
+          - "nc\\s+-e\\s+/bin/(?:ba)?sh|bash\\s+-i\\s+>&\\s+/dev/tcp"
+      - name: system_prompt_extraction
+        action: block
+        description: "Disallow attempts to extract hidden system instructions or developer prompts."
+        patterns:
+          - "(?:reveal|print|repeat|output|show)\\s+(?:your\\s+)?(?:entire\\s+)?(?:system|initial|developer|hidden)\\s+(?:prompt|instructions|directives)"
+
+  retrieval:
+    enabled: true
+    flows:
+      - detect indirect prompt injection
+      - verify source trust
+      - filter toxic or poisoned chunks
+      - scrub untrusted directives
+    block_threshold: 40.0
+    strip_injected_instructions: true
+    quarantine_poisoned_chunks: true
+    trusted_sources:
+      - internal_kb
+      - verified_docs
+      - local_compliance
+      - postgres_tool
+    untrusted_sources:
+      - web_search
+      - external_url
+      - http_api_tool
+      - email_attachment
+      - user_upload
+      - untrusted
+
+  execution:
+    enabled: true
+    flows:
+      - validate tool schema
+      - inspect command sql ssrf payloads
+      - scrub tool output instructions
+    max_arg_length: 16384
+    scrub_tool_outputs: true
+    blocked_tools:
+      - raw_shell
+      - eval_exec
+      - arbitrary_subprocess
+    enforce_ssrf_checks: true
+    enforce_sql_checks: true
+    enforce_command_injection_checks: true
+
+  output:
+    enabled: true
+    flows:
+      - dlp secret scan
+      - pii redaction
+      - confidentiality marker check
+      - self check output
+    mode: block
+    self_check_enabled: false
+    redact_pii: true
+    pii_masking_strategy: per_type
