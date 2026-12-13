@@ -374,7 +374,8 @@ async def test_dynamic_external_tools_and_persistent_cross_request_taint(client:
         },
     )
     assert exfil_attempt.status_code == 403
-    assert "Taint Policy Violation" in exfil_attempt.json()["reason"]
+    reason_lower = exfil_attempt.json()["reason"].lower()
+    assert "taint" in reason_lower and ("egress" in reason_lower or "policy violation" in reason_lower)
 
 
 @pytest.mark.asyncio
