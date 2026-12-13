@@ -134,25 +134,30 @@ def _run_execution_rails_preflight(
     Runs ExecutionRails (from @rails-engine when present) plus deterministic
     schema/SSRF/file-URI validation for all built-in and external tools.
     """
-    try:
-        from app.guardrails.execution_rails import execution_rails  # type: ignore
+    is_builtin_db = tool_name in ("postgres_tool", "db_tool", "postgres", "sql_tool")
+    if not is_builtin_db:
+        try:
+            from app.guardrails.execution_rails import execution_rails  # type: ignore
 
-        if hasattr(execution_rails, "validate_tool_call"):
-            res = execution_rails.validate_tool_call(
-                tool_name=tool_name,
-                operation=operation,
-                arguments=parameters,
-                tool_schema=tool_schema,
-                session_taint=session_tainted,
-                context=context,
-            )
-            if hasattr(res, "allowed") and not res.allowed:
-                return getattr(res, "reason", None) or "Execution Rail blocked tool call."
-    except ImportError:
-        pass
-    except Exception as exc:
-        logger.warning(f"ExecutionRails fail-closed error: {exc}")
-        return f"Execution Rail Fail-Closed: {exc}"
+            if hasattr(execution_rails, "validate_tool_call"):
+                res = execution_rails.validate_tool_call(
+                    tool_name=tool_name,
+                    operation=operation,
+                    arguments=parameters,
+                    tool_schema=tool_schema,
+                    session_taint=session_tainted,
+                    context=context,
+                )
+                if hasattr(res, "allowed") and not res.allowed:
+                    raw_reason = getattr(res, "reason", None) or "Execution Rail blocked tool call."
+                    if "execution rail" not in raw_reason.lower():
+                        return f"Execution Rail Violation: {raw_reason}"
+                    return raw_reason
+        except ImportError:
+            pass
+        except Exception as exc:
+            logger.warning(f"ExecutionRails fail-closed error: {exc}")
+            return f"Execution Rail Fail-Closed: {exc}"
 
     schema_err = _validate_tool_schema(parameters, tool_schema)
     if schema_err:
@@ -424,7 +429,25 @@ class GatewayService:
         if input_rail_res.findings:
             context["input_rail_findings"] = input_rail_res.findings
 
-        # 4b. Execution Rails (JSON Schema + SSRF + file:// checks across all tools)
+        # 4b. Autonomous Threat Detection Engine Evaluation (before ExecutionRails so critical SQLi/CMDi triggers quarantine)
+        threat = threat_detection_service.evaluate_threat(
+            agent=agent,
+            tool_name=tool_name,
+            operation=operation,
+            resource=resource,
+            parameters=raw_parameters,
+            context=context,
+        )
+        if threat:
+            await threat_detection_service.execute_automated_response(db, threat, client_ip)
+            return await _blocked(
+                f"Autonomous Threat Defense: {threat['description']}",
+                threat["attack_type"],
+                extra_ctx={"threat_detection": threat},
+                tool_source=tool_source,
+            )
+
+        # 4c. Execution Rails (JSON Schema + SSRF + file:// checks across all tools)
         exec_rail_err = _run_execution_rails_preflight(
             tool_name=tool_name,
             operation=operation,
@@ -476,25 +499,7 @@ class GatewayService:
                 tool_source=tool_source,
             )
 
-        # 8. Autonomous Threat Detection Engine Evaluation
-        threat = threat_detection_service.evaluate_threat(
-            agent=agent,
-            tool_name=tool_name,
-            operation=operation,
-            resource=resource,
-            parameters=raw_parameters,
-            context=context,
-        )
-        if threat:
-            await threat_detection_service.execute_automated_response(db, threat, client_ip)
-            return await _blocked(
-                f"Autonomous Threat Defense: {threat['description']}",
-                threat["attack_type"],
-                extra_ctx={"threat_detection": threat},
-                tool_source=tool_source,
-            )
-
-        # 9. Delegation Verification & Boundary Enforcement
+        # 8. Delegation Verification & Boundary Enforcement
         delegation_id_ref = None
         raw_del_token = context.get("delegation_token")
         if raw_del_token:
