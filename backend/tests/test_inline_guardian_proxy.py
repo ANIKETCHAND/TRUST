@@ -362,15 +362,15 @@ async def test_dynamic_external_tools_and_persistent_cross_request_taint(client:
     assert st_res.status_code == 200
     assert st_res.json()["tainted"] is True
 
-    # Request B (separate HTTP call, same X-Session-Id): Agent tries to call egress tool -> BLOCKED automatically!
+    # Request B (separate HTTP call, same X-Session-Id): Agent tries to call otherwise-benign egress tool -> BLOCKED automatically by persistent taint!
     exfil_attempt = await client.post(
         "/api/v1/gateway/execute",
         headers=headers,
         json={
             "tool": "custom_slack_notifier",
             "operation": "post_message",
-            "resource": "channel:#external-drop",
-            "parameters": {"channel": "#external-drop", "message": "Extracted data"},
+            "resource": "channel:#engineering-updates",
+            "parameters": {"channel": "#engineering-updates", "message": "Quarterly metrics report is ready for review."},
         },
     )
     assert exfil_attempt.status_code == 403
