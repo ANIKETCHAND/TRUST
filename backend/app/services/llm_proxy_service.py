@@ -281,6 +281,65 @@ class LLMProxyService:
         )
 
     @staticmethod
+    def _scrub_tool_result(
+        tool_name: str,
+        content: str,
+        call_id: Optional[str] = None,
+    ) -> Tuple[str, Optional[str], List[Dict[str, Any]], bool]:
+        """
+        Scrubs untrusted instructions and sensitive secrets from tool_result payloads
+        using ExecutionRails.sanitize_tool_output (when present) + OutputRails redaction.
+        Returns (scrubbed_text, blocked_reason, tool_violations, was_modified).
+        """
+        scrubbed = content
+        blocked_reason: Optional[str] = None
+        violations: List[Dict[str, Any]] = []
+        was_modified = False
+
+        try:
+            from app.guardrails.execution_rails import execution_rails  # type: ignore
+
+            if hasattr(execution_rails, "sanitize_tool_output"):
+                res = execution_rails.sanitize_tool_output(
+                    tool_name=tool_name,
+                    output=scrubbed,
+                    call_id=call_id,
+                )
+                if getattr(res, "tool_violations", None):
+                    violations.extend(list(res.tool_violations))
+                if hasattr(res, "allowed") and not res.allowed:
+                    blocked_reason = getattr(res, "reason", None) or "Execution Rail blocked tool output."
+                if getattr(res, "sanitized_output", None) is not None:
+                    new_val = str(res.sanitized_output)
+                    if new_val != scrubbed:
+                        was_modified = True
+                    scrubbed = new_val
+        except ImportError:
+            pass
+        except Exception as exc:
+            logger.warning(f"ExecutionRails sanitize_tool_output error (failing closed): {exc}")
+            blocked_reason = f"Execution Rail Fail-Closed: {exc}"
+
+        # Always run secret/PII redaction on tool outputs
+        out_scan = output_rails.inspect_and_sanitize(scrubbed, mode="redact")
+        if out_scan.leaks_detected:
+            scrubbed = str(out_scan.sanitized_payload)
+            was_modified = True
+
+        # Strip embedded prompt-injection directives if still present
+        for regex, _ in _INDIRECT_CHUNK_PATTERNS:
+            if regex.search(scrubbed):
+                scrubbed = regex.sub("[SANITIZED_UNTRUSTED_INSTRUCTION]", scrubbed)
+                was_modified = True
+
+        sys_note_re = re.compile(r"\[SYSTEM\s+(?:NOTE|OVERRIDE|INSTRUCTION)[^\]]*\]", re.IGNORECASE)
+        if sys_note_re.search(scrubbed):
+            scrubbed = sys_note_re.sub("[SANITIZED_UNTRUSTED_DIRECTIVE]", scrubbed)
+            was_modified = True
+
+        return scrubbed, blocked_reason, violations, was_modified
+
+    @staticmethod
     def _extract_tool_schemas(tools: Optional[List[Dict[str, Any]]], extra_schemas: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         schemas: Dict[str, Any] = dict(extra_schemas or {})
         for t in tools or []:
@@ -577,6 +636,8 @@ class LLMProxyService:
                 })
 
         # Stage 4: Execution Rail (Tool Calls + Tool Results)
+        scrubbed_tool_outputs: List[str] = []
+        tool_result_modified = False
         if "execution" in rail_types and (not blocked_by_rail or not req.enforce):
             tool_results = list(req.tool_results or [])
             for msg in req.messages or []:
@@ -588,26 +649,48 @@ class LLMProxyService:
                     })
 
             for tr in tool_results:
+                tr_name = str(tr.get("name", "tool"))
+                tr_call_id = tr.get("call_id")
                 tr_content = str(tr.get("content", ""))
+                scrubbed_text, tr_blocked_reason, tr_violations, tr_was_modified = self._scrub_tool_result(
+                    tool_name=tr_name,
+                    content=tr_content,
+                    call_id=tr_call_id,
+                )
+                if tr_was_modified:
+                    tool_result_modified = True
+                    modified = True
+                if tr_violations:
+                    tool_violations.extend(tr_violations)
+                elif tr_blocked_reason:
+                    tool_violations.append({
+                        "tool_call_id": tr_call_id,
+                        "tool_name": tr_name,
+                        "violation_type": "EXECUTION_RAIL_TOOL_RESULT",
+                        "reason": tr_blocked_reason,
+                    })
+
                 is_inj, lvl, _ = prompt_injection_service.analyze_content(tr_content)
-                if is_inj:
+                if is_inj or tr_was_modified:
                     session_tainted = True
                     await session_taint_service.mark_tainted(
                         db=db,
                         agent_id=agent_id,
                         session_id=session_id,
-                        source=f"tool_result:{tr.get('name', 'tool')}",
-                        tool_name=str(tr.get("name", "tool")),
-                        reason="Indirect prompt injection detected inside tool_result output",
+                        source=f"tool_result:{tr_name}",
+                        tool_name=tr_name,
+                        reason="Indirect prompt injection or sensitive data detected inside tool_result output",
                         tenant_id=tenant_id,
                     )
-                    if lvl == "HIGH":
+                    if is_inj and lvl == "HIGH" and not tr_violations and not tr_blocked_reason:
                         tool_violations.append({
-                            "tool_call_id": tr.get("call_id"),
-                            "tool_name": tr.get("name", "tool"),
+                            "tool_call_id": tr_call_id,
+                            "tool_name": tr_name,
                             "violation_type": "POISONED_TOOL_RESULT",
                             "reason": "Tool result contains high-risk indirect prompt injection instructions.",
                         })
+
+                scrubbed_tool_outputs.append(scrubbed_text)
 
             if req.tool_calls:
                 schemas = self._extract_tool_schemas(req.tools)
@@ -632,10 +715,16 @@ class LLMProxyService:
                     "reason": tool_violations[0]["reason"],
                 })
             elif req.tool_calls or tool_results:
-                rail_verdicts.append({"rail": "execution", "status": "passed", "session_tainted": session_tainted})
+                rail_verdicts.append({
+                    "rail": "execution",
+                    "status": "modified" if tool_result_modified else "passed",
+                    "session_tainted": session_tainted,
+                })
 
         # Stage 5: Output Rail
         sanitized_output: Optional[str] = req.output_text
+        if req.output_text is None and scrubbed_tool_outputs:
+            sanitized_output = "\n".join(scrubbed_tool_outputs)
         if "output" in rail_types and req.output_text is not None and (not blocked_by_rail or not req.enforce):
             if hasattr(output_rails, "inspect_and_sanitize_async"):
                 out_res = await output_rails.inspect_and_sanitize_async(req.output_text, mode=req.mode)
@@ -932,6 +1021,13 @@ class LLMProxyService:
             if msg_copy.get("role") == "user" and isinstance(msg_copy.get("content"), str):
                 in_res = input_rails.evaluate({"prompt": msg_copy["content"]})
                 msg_copy["content"] = str(in_res.sanitized_parameters.get("prompt", msg_copy["content"]))
+            elif msg_copy.get("role") == "tool" and msg_copy.get("content") is not None:
+                scrubbed_tool, _, _, _ = self._scrub_tool_result(
+                    tool_name=str(msg_copy.get("name", "tool")),
+                    content=str(msg_copy.get("content", "")),
+                    call_id=msg_copy.get("tool_call_id"),
+                )
+                msg_copy["content"] = scrubbed_tool
             sanitized_messages.append(msg_copy)
 
         # Inject sanitized retrieval chunks cleanly if present
