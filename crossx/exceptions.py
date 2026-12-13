@@ -1,6 +1,9 @@
+from typing import Optional
+
+
 class CrossXSecurityError(Exception):
-    """Base exception for all CrossX Security Gateway violations."""
-    def __init__(self, message: str, decision: str = "BLOCKED", details: dict = None):
+    """Base exception for all CrossX Security Gateway violations and fail-closed errors."""
+    def __init__(self, message: str, decision: str = "BLOCKED", details: Optional[dict] = None):
         super().__init__(message)
         self.message = message
         self.decision = decision
@@ -8,8 +11,21 @@ class CrossXSecurityError(Exception):
 
 
 class CrossXBlockedError(CrossXSecurityError):
-    """Raised when an agent tool call is explicitly blocked by zero-trust policies."""
+    """Raised when an agent request, prompt, or tool call is blocked by CrossX guardrails."""
     pass
+
+
+class CrossXRailBlockedError(CrossXBlockedError):
+    """Raised when a specific CrossX guardrail stage (input, dialog, retrieval, execution, output) blocks execution."""
+    def __init__(
+        self,
+        message: str,
+        rail: str = "unknown",
+        decision: str = "BLOCKED",
+        details: Optional[dict] = None,
+    ):
+        super().__init__(message, decision=decision, details=details)
+        self.rail = rail
 
 
 class CrossXQuarantinedError(CrossXSecurityError):

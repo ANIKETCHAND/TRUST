@@ -272,4 +272,10 @@ export const api = {
   getTestAgentStatus: () => apiClient.get<any>('/simulations/agent/status'),
   performAgentAction: (action: string, reason?: string) => apiClient.post<any>('/simulations/agent/action', { action, reason }),
   executeTestAgentTask: (taskPrompt: string, context?: any) => apiClient.post<any>('/simulations/agent/execute', { task_prompt: taskPrompt, context: context || {} }),
+
+  // Live Guardian Proxy & 5-Stage Guardrails APIs
+  checkGuardrails: (data: any) => apiClient.post<any>('/guardrails/check', data),
+  checkGuardrailsRetrieval: (data: any) => apiClient.post<any>('/guardrails/retrieval', data),
+  getGuardrailsConfig: () => apiClient.get<any>('/guardrails/config'),
+  updateGuardrailsConfig: (data: any) => apiClient.put<any>('/guardrails/config', data),
 };

@@ -49,6 +49,7 @@ const navGroups: NavGroup[] = [
   {
     label: 'Security',
     items: [
+      { id: 'guardian', label: 'Live Guardian Rails', icon: ShieldCheck, tag: 'PROXY' },
       { id: 'delegations', label: 'Delegation Graph', icon: GitFork },
       { id: 'provenance', label: 'Provenance Explorer', icon: Network },
       { id: 'policies', label: 'Security Policies', icon: Shield },

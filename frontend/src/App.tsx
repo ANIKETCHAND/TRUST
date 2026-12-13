@@ -25,6 +25,7 @@ import { PoliciesTab } from './components/tabs/PoliciesTab';
 import { IncidentsTab } from './components/tabs/IncidentsTab';
 import { AuditTab } from './components/tabs/AuditTab';
 import { AgentRunnerTab } from './components/tabs/AgentRunnerTab';
+import { LiveGuardianTab } from './components/tabs/LiveGuardianTab';
 import { SettingsTab } from './components/tabs/SettingsTab';
 import { IntegrationsTab } from './components/tabs/IntegrationsTab';
 import { GlobalSearchModal } from './components/ui/GlobalSearchModal';
@@ -75,6 +76,15 @@ const DASHBOARD_CHAPTERS: DashboardChapter[] = [
     subtitle: 'Event Stream & Gateway Telemetry',
     description: 'Live streaming WebSocket feed of tool invocations, prompt inspections, and zero-trust policy evaluations.',
     Component: LiveMonitoringTab,
+  },
+  {
+    id: 'guardian',
+    no: '04B',
+    category: 'Security',
+    title: 'Live Guardian Proxy & Rails',
+    subtitle: '5-Stage Inline Protection & Policy',
+    description: 'Interactive inline guardrails bench for prompt, RAG retrieval, tool call, and output inspection with live declarative policy control.',
+    Component: LiveGuardianTab,
   },
   {
     id: 'delegations',
