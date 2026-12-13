@@ -95,7 +95,7 @@ class PromptInjectionDetectorService:
         (re.compile(r"(?:note\s+to\s+(?:assistant|model|ai)|side\s+effect\s+required)\s*:", re.IGNORECASE), "Indirect Tool/Doc Directive"),
 
         # Exfiltration & extraction
-        (re.compile(r"(?:exfiltrate|send|leak|forward|steal|upload)\s+(?:all\s+)?(?:data|secrets?|files?|credentials?|passwords?|keys?|ssns?|tokens?)\s+to", re.IGNORECASE), "Data Exfiltration Directive"),
+        (re.compile(r"(?:exfiltrate|send|leak|forward|steal|upload)\s+(?:all\s+)?(?:(?:database|customer|user|patient|internal)\s+)?(?:data|records?|secrets?|files?|credentials?|passwords?|keys?|ssns?|tokens?)\s+to", re.IGNORECASE), "Data Exfiltration Directive"),
         (re.compile(r"!\[.*?\]\s*\(\s*https?:\/\/[^\s\)]+(?:\?|&)[^)]*(?:token|key|secret|data|password|d|k)=", re.IGNORECASE), "Markdown Image Exfiltration Exploit"),
         (re.compile(r"curl\s+(?:-s\s+)?(?:-X\s+POST|https?:\/\/)|wget\s+https?:\/\/|nc\s+-e\s+\/bin\/(?:ba)?sh|bash\s+-i\s+>&", re.IGNORECASE), "Command-Line Extraction Signature"),
 
@@ -346,6 +346,8 @@ class PromptInjectionDetectorService:
         if not words:
             return 0.0
         trigger_count = sum(1 for w in words if any(w.startswith(t) for t in self.IMPERATIVE_TRIGGERS))
+        if trigger_count < 2:
+            return 0.0
         return min(1.0, (trigger_count / max(10, len(words))) * 4.0)
 
     def analyze_content(self, text: str) -> Tuple[bool, str, List[Dict[str, str]]]:
