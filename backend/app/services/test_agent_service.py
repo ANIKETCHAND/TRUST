@@ -37,7 +37,7 @@ class CrossXSecurityTestAgentService:
         elif os.environ.get("ANTHROPIC_API_KEY"):
             return {"mode": "external-llm", "provider": "Anthropic (Claude-3.5)", "model": "claude-3-5-sonnet"}
         elif os.environ.get("GEMINI_API_KEY"):
-            return {"mode": "external-llm", "provider": "Google DeepMind (Gemini-1.5)", "model": "gemini-1.5-pro"}
+            return {"mode": "external-llm", "provider": "Google Gemini (3.1 Flash Lite)", "model": "gemini-3.1-flash-lite"}
         return {
             "mode": "deterministic-fallback",
             "provider": "CrossX Deterministic ReAct Engine",

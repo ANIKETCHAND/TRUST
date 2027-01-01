@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Union
 
 from app.guardrails.config_loader import RetrievalRailConfig, get_active_config
+from app.guardrails.context_bloat import evaluate_context_bloat
 from app.guardrails.output_rails import output_rails
 from app.services.prompt_injection_service import prompt_injection_service
 
@@ -158,6 +159,39 @@ class RetrievalRails:
             chunk_findings: List[Dict[str, Any]] = []
             chunk_risk = 0.0
 
+            # 0. Context Bloat / Padding Attack Detection on RAG chunk
+            if cfg.context_bloat.enabled and content:
+                bloat_res = evaluate_context_bloat(
+                    content,
+                    source="retrieval",
+                    enabled=cfg.context_bloat.enabled,
+                    action=cfg.context_bloat.action,
+                    max_chars=cfg.context_bloat.max_chars,
+                    min_chars=cfg.context_bloat.min_chars,
+                    min_entropy=cfg.context_bloat.min_entropy,
+                    max_run_ratio=cfg.context_bloat.max_run_ratio,
+                    ngram_size=cfg.context_bloat.ngram_size,
+                    max_repetition_ratio=cfg.context_bloat.max_repetition_ratio,
+                )
+                if not bloat_res.allowed:
+                    chunk_findings.append({
+                        "chunk_index": idx,
+                        "source": chunk["source"],
+                        "category": "CONTEXT_BLOAT_RETRIEVAL",
+                        "pattern": bloat_res.reason or "Context bloat padding in RAG chunk",
+                        "severity": "HIGH",
+                    })
+                    chunk_risk += 55.0
+                elif bloat_res.text != content:
+                    content = bloat_res.text
+                    chunk_findings.append({
+                        "chunk_index": idx,
+                        "source": chunk["source"],
+                        "category": "CONTEXT_BLOAT_TRUNCATED",
+                        "pattern": "Oversized RAG chunk truncated by Context Bloat policy",
+                        "severity": "MEDIUM",
+                    })
+
             # 1. Indirect Prompt Injection Regexes
             for regex, desc, weight in self.INDIRECT_PATTERNS:
                 m = regex.search(content)
@@ -247,9 +281,11 @@ class RetrievalRails:
                 blocked_entry["risk_score"] = round(chunk_risk, 1)
                 blocked_entry["findings"] = chunk_findings
                 blocked_entry["reason"] = chunk_findings[0]["pattern"] if chunk_findings else "Poisoned retrieval chunk"
-                if cfg.strip_injected_instructions and not cfg.quarantine_poisoned_chunks:
+                if mode == "redact" or (cfg.strip_injected_instructions and not cfg.quarantine_poisoned_chunks):
                     sanitized_entry = dict(chunk)
-                    sanitized_entry["content"] = self._strip_malicious_directives(content)
+                    stripped = self._strip_malicious_directives(content)
+                    redacted = output_rails.inspect_and_sanitize(stripped, mode="redact").sanitized_payload
+                    sanitized_entry["content"] = redacted
                     sanitized_entry["sanitized"] = True
                     safe_chunks.append(sanitized_entry)
                 else:

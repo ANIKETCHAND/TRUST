@@ -22,6 +22,7 @@ interface RailVerdict {
   rail: string;
   status: string;
   risk_score?: number;
+  duration_ms?: number;
   findings?: Array<string | Record<string, any>>;
   reason?: string | null;
 }
@@ -38,6 +39,7 @@ interface GuardrailCheckResult {
   sanitized_chunks?: any[] | null;
   sanitized_output?: string | null;
   tool_violations?: any[];
+  stats?: Record<string, number>;
 }
 
 const GUARDIAN_PRESETS = [
@@ -118,17 +120,30 @@ export const LiveGuardianTab: React.FC = () => {
   const [runningCheck, setRunningCheck] = useState(false);
   const [checkResult, setCheckResult] = useState<GuardrailCheckResult | null>(null);
   const [retrievalResult, setRetrievalResult] = useState<any | null>(null);
+  const [chatProxyResult, setChatProxyResult] = useState<any | null>(null);
 
   // Declarative config state
   const [configData, setConfigData] = useState<any | null>(null);
-  const [configViewMode, setConfigViewMode] = useState<'yaml' | 'json'>('json');
+  const [configViewMode, setConfigViewMode] = useState<'yaml' | 'colang' | 'json'>('json');
   const [configText, setConfigText] = useState('');
+  const [yamlText, setYamlText] = useState('');
+  const [colangText, setColangText] = useState('');
   const [loadingConfig, setLoadingConfig] = useState(true);
   const [savingConfig, setSavingConfig] = useState(false);
 
   const serializeConfigForEditor = (res: any) => {
     if (!res) return '';
-    const { yaml: _yaml, ...jsonFields } = res;
+    const {
+      yaml: _yaml,
+      colang: _colang,
+      colang_flows: _cf,
+      topic_rules: _tr,
+      perplexity_threshold: _pt,
+      prefix_suffix_perplexity_threshold: _pspt,
+      pii_masking_strategy: _pms,
+      self_check_judge: _scj,
+      ...jsonFields
+    } = res;
     return JSON.stringify(jsonFields?.config || jsonFields, null, 2);
   };
 
@@ -138,6 +153,8 @@ export const LiveGuardianTab: React.FC = () => {
       const res = await api.getGuardrailsConfig();
       setConfigData(res);
       setConfigText(serializeConfigForEditor(res));
+      setYamlText(res?.yaml || '');
+      setColangText(res?.colang || '');
     } catch (err: any) {
       // Non-fatal if backend route is still booting
       setConfigData(null);
@@ -170,6 +187,7 @@ export const LiveGuardianTab: React.FC = () => {
     setRunningCheck(true);
     setCheckResult(null);
     setRetrievalResult(null);
+    setChatProxyResult(null);
 
     try {
       let parsedToolArgs: Record<string, any> = {};
@@ -242,6 +260,7 @@ export const LiveGuardianTab: React.FC = () => {
     }
     setRunningCheck(true);
     setRetrievalResult(null);
+    setChatProxyResult(null);
     try {
       const res = await api.checkGuardrailsRetrieval({
         session_id: sessionId || 'guardian-ui-sess-01',
@@ -267,17 +286,73 @@ export const LiveGuardianTab: React.FC = () => {
     }
   };
 
+  const handleRunChatProxy = async () => {
+    setRunningCheck(true);
+    setChatProxyResult(null);
+    try {
+      const payload: Record<string, any> = {
+        model: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: prompt }],
+        guardrails: {
+          session_id: sessionId || 'guardian-ui-sess-01',
+          enforce: false,
+          mode: outputMode,
+          ...(ragChunk.trim()
+            ? {
+                retrieved_chunks: [
+                  {
+                    content: ragChunk,
+                    source: ragSource || 'rag_document',
+                    trust_level: ragTrust,
+                  },
+                ],
+              }
+            : {}),
+        },
+      };
+      const res = await api.proxyChatCompletions(payload);
+      setChatProxyResult(res);
+      const gr = res?.crossx_guardrails;
+      if (gr?.allowed === false) {
+        toast.warning(`Chat Proxy Blocked (${gr.blocked_by_rail})`, gr.reason || 'Policy violation detected.');
+      } else {
+        toast.success('Inline Chat Proxy Completed', 'Response verified across 5-stage Guardian Proxy.');
+      }
+    } catch (err: any) {
+      toast.error('Chat Proxy Error', err.message || 'Error invoking /api/v1/chat/completions');
+    } finally {
+      setRunningCheck(false);
+    }
+  };
+
+  const handleResetSession = async () => {
+    try {
+      await api.resetGuardrailsSession(sessionId || 'guardian-ui-sess-01');
+      toast.success('Session Reset', `Cleared taint and turn state for ${sessionId || 'guardian-ui-sess-01'}.`);
+    } catch (err: any) {
+      toast.error('Session Reset Failed', err.message || 'Could not reset session state.');
+    }
+  };
+
   const handleSaveConfig = async () => {
-    if (!configData && !configText.trim()) return;
     setSavingConfig(true);
     try {
-      const body = JSON.parse(configText);
+      let body: Record<string, any>;
+      if (configViewMode === 'yaml') {
+        body = { yaml: yamlText };
+      } else if (configViewMode === 'colang') {
+        body = { colang: colangText };
+      } else {
+        body = JSON.parse(configText);
+      }
       const updated = await api.updateGuardrailsConfig(body);
       setConfigData(updated);
       setConfigText(serializeConfigForEditor(updated));
+      setYamlText(updated?.yaml || yamlText);
+      setColangText(updated?.colang || colangText);
       toast.success('Guardrails Policy Saved', 'Declarative rail configuration updated on backend.');
     } catch (err: any) {
-      toast.error('Config Save Failed', err.message || 'Configuration must be valid JSON.');
+      toast.error('Config Save Failed', err.message || 'Configuration syntax error.');
     } finally {
       setSavingConfig(false);
     }
@@ -299,6 +374,7 @@ export const LiveGuardianTab: React.FC = () => {
       const res = await api.updateGuardrailsConfig(updatedCfg);
       setConfigData(res);
       setConfigText(serializeConfigForEditor(res));
+      setYamlText(res?.yaml || yamlText);
       toast.success('Rail Updated', `${railKey} rail ${!current ? 'enabled' : 'disabled'}.`);
     } catch (err: any) {
       toast.error('Rail Toggle Failed', err.message);
@@ -322,6 +398,13 @@ export const LiveGuardianTab: React.FC = () => {
           </p>
         </div>
         <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={handleResetSession}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:bg-[var(--card-soft)] transition-all"
+          >
+            <span>Reset Session Taint</span>
+          </button>
           <button
             onClick={loadConfig}
             disabled={loadingConfig}
@@ -498,6 +581,15 @@ export const LiveGuardianTab: React.FC = () => {
               <Database className="h-3.5 w-3.5" />
               <span>Test Retrieval Rail</span>
             </button>
+            <button
+              type="button"
+              onClick={handleRunChatProxy}
+              disabled={runningCheck}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--card-soft)] px-3.5 py-2.5 text-xs font-semibold text-[var(--ink)] hover:bg-[var(--tint)] transition-colors disabled:opacity-50"
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              <span>Test Chat Proxy</span>
+            </button>
           </div>
         </div>
 
@@ -530,7 +622,7 @@ export const LiveGuardianTab: React.FC = () => {
             )}
           </div>
 
-          {!checkResult && !retrievalResult ? (
+          {!checkResult && !retrievalResult && !chatProxyResult ? (
             <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--card-soft)] p-10 text-center text-xs text-[var(--ink-2)]">
               Select a preset or enter inputs on the left and click <strong>Run 5-Stage Guardian Check</strong> to inspect live rail verdicts.
             </div>
@@ -597,6 +689,9 @@ export const LiveGuardianTab: React.FC = () => {
                               </span>
                             </div>
                             <div className="flex items-center gap-2 font-mono text-[11px]">
+                              {typeof rv.duration_ms === 'number' && (
+                                <span className="text-[var(--ink-2)]">{rv.duration_ms.toFixed(1)}ms</span>
+                              )}
                               {typeof rv.risk_score === 'number' && (
                                 <span className="text-[var(--ink-2)]">risk: {rv.risk_score.toFixed(1)}</span>
                               )}
@@ -659,6 +754,15 @@ export const LiveGuardianTab: React.FC = () => {
                   </pre>
                 </div>
               )}
+
+              {chatProxyResult && (
+                <div className="space-y-2 text-xs">
+                  <div className="font-semibold text-[var(--ink)]">Inline Chat Proxy (/v1/chat/completions) Response</div>
+                  <pre className="rounded-lg border border-[var(--line)] bg-[var(--card-soft)] p-3 font-mono text-[11px] text-[var(--ink)] overflow-x-auto max-h-64">
+                    {JSON.stringify(chatProxyResult, null, 2)}
+                  </pre>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -687,7 +791,7 @@ export const LiveGuardianTab: React.FC = () => {
                     : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
                 }`}
               >
-                JSON (Edit)
+                JSON
               </button>
               <button
                 type="button"
@@ -698,20 +802,29 @@ export const LiveGuardianTab: React.FC = () => {
                     : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
                 }`}
               >
-                YAML (Declarative)
+                YAML
               </button>
-            </div>
-            {configViewMode === 'json' && (
               <button
                 type="button"
-                onClick={handleSaveConfig}
-                disabled={savingConfig || !configText.trim()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--btn)] px-3.5 py-2 text-xs font-semibold text-[var(--btn-ink)] hover:opacity-90 disabled:opacity-50"
+                onClick={() => setConfigViewMode('colang')}
+                className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                  configViewMode === 'colang'
+                    ? 'bg-[var(--card)] text-[var(--ink)] font-semibold'
+                    : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
+                }`}
               >
-                <Save className="h-3.5 w-3.5" />
-                <span>{savingConfig ? 'Saving...' : 'Save Policy Config'}</span>
+                Colang (.co)
               </button>
-            )}
+            </div>
+            <button
+              type="button"
+              onClick={handleSaveConfig}
+              disabled={savingConfig}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--btn)] px-3.5 py-2 text-xs font-semibold text-[var(--btn-ink)] hover:opacity-90 disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" />
+              <span>{savingConfig ? 'Saving...' : 'Save Policy Config'}</span>
+            </button>
           </div>
         </div>
 
@@ -741,9 +854,21 @@ export const LiveGuardianTab: React.FC = () => {
         )}
 
         {configViewMode === 'yaml' ? (
-          <pre className="w-full max-h-80 overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--card-soft)] p-3 font-mono text-[11px] text-[var(--ink)] leading-relaxed whitespace-pre-wrap">
-            {configData?.yaml || 'YAML serialization unavailable from backend.'}
-          </pre>
+          <textarea
+            rows={12}
+            value={yamlText}
+            onChange={(e) => setYamlText(e.target.value)}
+            placeholder="Declarative NeMo-style YAML guardrails configuration..."
+            className="w-full rounded-xl border border-[var(--line)] bg-[var(--card-soft)] p-3 font-mono text-[11px] text-[var(--ink)] leading-relaxed focus:outline-none focus:border-[var(--accent)]"
+          />
+        ) : configViewMode === 'colang' ? (
+          <textarea
+            rows={12}
+            value={colangText}
+            onChange={(e) => setColangText(e.target.value)}
+            placeholder="Declarative Colang (.co) dialog and refusal flows..."
+            className="w-full rounded-xl border border-[var(--line)] bg-[var(--card-soft)] p-3 font-mono text-[11px] text-[var(--ink)] leading-relaxed focus:outline-none focus:border-[var(--accent)]"
+          />
         ) : (
           <textarea
             rows={10}

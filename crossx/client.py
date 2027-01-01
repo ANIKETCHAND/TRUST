@@ -470,6 +470,31 @@ class CrossXClient:
         """Updates the declarative guardrails configuration on CrossX."""
         return self._request("PUT", "/api/v1/guardrails/config", config)
 
+    def reset_session(self, session_id: Optional[str] = None) -> Dict[str, Any]:
+        """Resets persistent taint, turn count, and dialog state for a Guardian session."""
+        sid = session_id or self.session_id
+        return self._request("POST", "/api/v1/guardrails/session/reset", {"session_id": sid})
+
+    def nemo_check(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        rail_types: Optional[List[str]] = None,
+        session_id: Optional[str] = None,
+        enforce: bool = True,
+    ) -> Dict[str, Any]:
+        """Calls NeMo-compatible POST /v1/checks endpoint fail-closed."""
+        payload: Dict[str, Any] = {
+            "messages": messages,
+            "session_id": session_id or self.session_id,
+            "enforce": enforce,
+        }
+        if tools is not None:
+            payload["tools"] = tools
+        if rail_types is not None:
+            payload["guardrails"] = {"rail_types": rail_types, "thread_id": session_id or self.session_id}
+        return self._request("POST", "/v1/checks", payload)
+
     def report_execution_result(
         self,
         tool: str,

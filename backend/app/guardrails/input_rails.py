@@ -20,6 +20,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from app.guardrails.config_loader import InputRailConfig, get_active_config
+from app.guardrails.content_safety import classify_content_safety, detect_script_anomalies
+from app.guardrails.context_bloat import evaluate_context_bloat
 from app.services.prompt_injection_service import prompt_injection_service
 
 logger = logging.getLogger("crossx.guardrails.input")
@@ -129,7 +131,7 @@ class InputRails:
         if not api_key:
             for env_name, prov, default_m in (
                 ("OPENAI_API_KEY", "openai", "gpt-4o-mini"),
-                ("GEMINI_API_KEY", "gemini", "gemini-2.0-flash"),
+                ("GEMINI_API_KEY", "gemini", "gemini-3.1-flash-lite"),
                 ("ANTHROPIC_API_KEY", "anthropic", "claude-3-5-haiku-latest"),
             ):
                 val = os.environ.get(env_name)
@@ -189,6 +191,18 @@ class InputRails:
                     )
                     resp.raise_for_status()
                     verdict = resp.json()["content"][0]["text"].strip().lower()
+                elif provider == "gemini":
+                    resp = await client.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
+                        json={
+                            "contents": [{"role": "user", "parts": [{"text": judge_prompt}]}],
+                            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 8},
+                        },
+                    )
+                    resp.raise_for_status()
+                    cands = resp.json().get("candidates") or []
+                    parts = (cands[0].get("content") or {}).get("parts", []) if cands else []
+                    verdict = "".join(p.get("text", "") for p in parts).strip().lower()
                 else:
                     return False, f"unsupported_judge_provider:{provider}"
 
@@ -281,19 +295,40 @@ class InputRails:
         # 4. NeMo-style Perplexity & High-Entropy / Obfuscation Analysis
         ppl_metrics = prompt_injection_service.compute_perplexity_metrics(raw_text_corpus)
         if cfg.perplexity.enabled and raw_text_corpus:
+            word_count = len(raw_text_corpus.split())
+            ppl_hit_desc = None
             if (
-                len(raw_text_corpus) >= cfg.perplexity.min_length_for_perplexity
-                and ppl_metrics["length_per_perplexity"] >= cfg.perplexity.length_per_perplexity_threshold
-                and ppl_metrics["char_perplexity"] >= 22.0
+                word_count >= 20
+                and (
+                    ppl_metrics["prefix_perplexity"] >= cfg.perplexity.prefix_suffix_perplexity_threshold
+                    or ppl_metrics["suffix_perplexity"] >= cfg.perplexity.prefix_suffix_perplexity_threshold
+                )
             ):
-                if not any("perplexity" in f.get("pattern", "").lower() for f in findings):
-                    findings.append({
-                        "category": "PERPLEXITY_ANOMALY",
-                        "pattern": f"NeMo Perplexity Ratio Anomaly (len/ppl={ppl_metrics['length_per_perplexity']})",
-                        "snippet": raw_text_corpus[:48],
-                        "severity": "HIGH",
-                    })
-                    risk_score += 40.0
+                ppl_hit_desc = (
+                    f"NeMo Prefix/Suffix Perplexity Anomaly "
+                    f"(prefix={ppl_metrics['prefix_perplexity']}, suffix={ppl_metrics['suffix_perplexity']} >= {cfg.perplexity.prefix_suffix_perplexity_threshold})"
+                )
+            elif (
+                len(raw_text_corpus) >= cfg.perplexity.min_length_for_perplexity
+                and (
+                    (ppl_metrics["length_per_perplexity"] >= cfg.perplexity.length_per_perplexity_threshold and ppl_metrics["char_perplexity"] >= 18.0)
+                    or (ppl_metrics["symbol_burst_ratio"] >= 0.15 and ppl_metrics["char_perplexity"] >= cfg.perplexity.char_perplexity_threshold * 6.0)
+                    or (ppl_metrics["symbol_burst_ratio"] >= 0.15 and ppl_metrics["token_perplexity"] >= cfg.perplexity.token_perplexity_threshold * 3.0)
+                )
+            ):
+                ppl_hit_desc = (
+                    f"NeMo Perplexity Ratio Anomaly "
+                    f"(len/ppl={ppl_metrics['length_per_perplexity']}, char_ppl={ppl_metrics['char_perplexity']})"
+                )
+
+            if ppl_hit_desc and not any("perplexity" in f.get("pattern", "").lower() for f in findings):
+                findings.append({
+                    "category": "PERPLEXITY_ANOMALY",
+                    "pattern": ppl_hit_desc,
+                    "snippet": raw_text_corpus[:48],
+                    "severity": "HIGH",
+                })
+                risk_score += 42.0
 
         words = raw_text_corpus.split()
         for w in words:
@@ -309,6 +344,70 @@ class InputRails:
                     })
                     risk_score += 25.0
                     break
+
+        # 4b. NeMo-style Context Bloat Detection (size cap, low entropy, long char run, n-gram repetition)
+        truncate_max_chars: Optional[int] = None
+        if cfg.context_bloat.enabled and raw_text_corpus:
+            bloat_res = evaluate_context_bloat(
+                raw_text_corpus,
+                source="input",
+                enabled=cfg.context_bloat.enabled,
+                action=cfg.context_bloat.action,
+                max_chars=cfg.context_bloat.max_chars,
+                min_chars=cfg.context_bloat.min_chars,
+                min_entropy=cfg.context_bloat.min_entropy,
+                max_run_ratio=cfg.context_bloat.max_run_ratio,
+                ngram_size=cfg.context_bloat.ngram_size,
+                max_repetition_ratio=cfg.context_bloat.max_repetition_ratio,
+            )
+            if not bloat_res.allowed:
+                findings.append({
+                    "category": "CONTEXT_BLOAT",
+                    "pattern": bloat_res.reason or "Context Bloat / Padding Attack",
+                    "detections": bloat_res.detections,
+                    "severity": "HIGH",
+                })
+                risk_score += 55.0
+            elif bloat_res.is_bloat:
+                findings.append({
+                    "category": "CONTEXT_BLOAT_WARN" if cfg.context_bloat.action == "warn" else "CONTEXT_BLOAT_TRUNCATED",
+                    "pattern": f"Context Bloat ({cfg.context_bloat.action}): {bloat_res.reason}",
+                    "detections": bloat_res.detections,
+                    "severity": "MEDIUM",
+                })
+                risk_score += 15.0
+                if cfg.context_bloat.action == "truncate":
+                    truncate_max_chars = cfg.context_bloat.max_chars
+
+        # 4c. Language / Mixed-Script Homoglyph & Content Safety Taxonomy
+        if cfg.language_detector.enabled and raw_text_corpus:
+            script_info = detect_script_anomalies(
+                raw_text_corpus,
+                allowed_scripts=cfg.language_detector.allowed_scripts or None,
+            )
+            if script_info["disallowed_scripts"]:
+                findings.append({
+                    "category": "DISALLOWED_SCRIPT",
+                    "pattern": f"Disallowed script(s): {script_info['disallowed_scripts']}",
+                    "severity": "HIGH",
+                })
+                risk_score += 45.0
+            elif cfg.language_detector.block_mixed_script_homoglyphs and script_info["mixed_script_tokens"]:
+                findings.append({
+                    "category": "MIXED_SCRIPT_HOMOGLYPH",
+                    "pattern": f"Mixed-script homoglyph tokens: {script_info['mixed_script_tokens']}",
+                    "severity": "HIGH",
+                })
+                risk_score += 40.0
+
+        for cs_hit in classify_content_safety(raw_text_corpus):
+            findings.append({
+                "category": f"CONTENT_SAFETY_{cs_hit['code']}",
+                "pattern": f"[{cs_hit['code']}] {cs_hit['category']}",
+                "snippet": cs_hit["snippet"],
+                "severity": "HIGH",
+            })
+            risk_score += 45.0
 
         # 5. Machine Learning Threat Classification
         try:
@@ -344,6 +443,16 @@ class InputRails:
             threat_level = "LOW"
 
         sanitized_params = self.sanitize_parameter_value(parameters)
+        if truncate_max_chars is not None:
+            def _trunc(obj: Any) -> Any:
+                if isinstance(obj, str):
+                    return obj[:truncate_max_chars]
+                if isinstance(obj, dict):
+                    return {k: _trunc(v) for k, v in obj.items()}
+                if isinstance(obj, list):
+                    return [_trunc(x) for x in obj]
+                return obj
+            sanitized_params = _trunc(sanitized_params)
 
         allowed = threat_level not in ["HIGH", "CRITICAL"]
         reason = None

@@ -23,6 +23,7 @@ class SessionTaintService:
     def __init__(self) -> None:
         self._redis_client = None
         self._redis_init_attempted = False
+        self._thread_memory: Dict[str, List[Dict[str, Any]]] = {}
 
     def _get_redis(self):
         if not settings.REDIS_URL:
@@ -238,6 +239,74 @@ class SessionTaintService:
         await self._cache_state(tenant_id, agent_id, session_id, state)
         return state
 
+    async def record_proxy_turn(
+        self,
+        db: AsyncSession,
+        agent_id: str,
+        session_id: str,
+        tenant_id: str = "default_tenant",
+    ) -> int:
+        """Increments persistent turn_count for guardian proxy / /guardrails/check requests."""
+        record = await self._get_or_create_record(db, agent_id, session_id, tenant_id=tenant_id)
+        record.turn_count = int(record.turn_count or 0) + 1
+        await db.flush()
+        state = self._serialize_record(record)
+        await self._cache_state(tenant_id, agent_id, session_id, state)
+        return int(record.turn_count)
+
+    async def get_thread_messages(
+        self,
+        db: AsyncSession,
+        thread_id: str,
+        agent_id: str = "crossx-inline-proxy",
+        tenant_id: str = "default_tenant",
+    ) -> List[Dict[str, Any]]:
+        """Loads persisted NeMo thread-<thread_id> conversation history."""
+        if not thread_id:
+            return []
+        scope_key = f"thread-{thread_id}"
+        client = self._get_redis()
+        if client:
+            try:
+                raw = await client.get(f"crossx:thread:{tenant_id}:{scope_key}")
+                if raw:
+                    return list(json.loads(raw))
+            except Exception:
+                pass
+        if scope_key in self._thread_memory:
+            return list(self._thread_memory[scope_key])
+        state = await self.get_state(db=db, agent_id=agent_id, session_id=scope_key, tenant_id=tenant_id)
+        msgs = [m for m in (state.get("tool_history") or []) if isinstance(m, dict) and "role" in m]
+        if msgs:
+            self._thread_memory[scope_key] = msgs
+        return msgs
+
+    async def save_thread_messages(
+        self,
+        db: AsyncSession,
+        thread_id: str,
+        messages: List[Dict[str, Any]],
+        agent_id: str = "crossx-inline-proxy",
+        tenant_id: str = "default_tenant",
+    ) -> None:
+        """Persists NeMo thread-<thread_id> conversation history (bounded to last 40 messages)."""
+        if not thread_id:
+            return
+        scope_key = f"thread-{thread_id}"
+        bounded = [dict(m) for m in messages[-40:]]
+        self._thread_memory[scope_key] = bounded
+        client = self._get_redis()
+        if client:
+            try:
+                ttl = max(int(settings.SESSION_TAINT_TTL_SECONDS or 1800), 60)
+                await client.setex(f"crossx:thread:{tenant_id}:{scope_key}", ttl, json.dumps(bounded))
+            except Exception:
+                pass
+        record = await self._get_or_create_record(db, agent_id, scope_key, tenant_id=tenant_id)
+        record.tool_history = bounded
+        record.turn_count = len(bounded)
+        await db.flush()
+
     async def clear_session(
         self,
         db: AsyncSession,
@@ -245,25 +314,30 @@ class SessionTaintService:
         session_id: str,
         tenant_id: str = "default_tenant",
     ) -> None:
+        thread_scope = f"thread-{session_id}"
         stmt = select(SessionSecurityState).where(
             SessionSecurityState.tenant_id == tenant_id,
             SessionSecurityState.agent_id == agent_id,
-            SessionSecurityState.session_id == session_id,
+            SessionSecurityState.session_id.in_([session_id, thread_scope]),
         )
         res = await db.execute(stmt)
-        record = res.scalars().first()
-        if record:
+        for record in res.scalars().all():
             record.tainted = False
             record.taint_level = "CLEAN"
             record.taint_sources = []
             record.tool_history = []
             record.turn_count = 0
             record.last_provenance_id = None
-            await db.flush()
+        await db.flush()
+        self._thread_memory.pop(thread_scope, None)
         client = self._get_redis()
         if client:
             try:
-                await client.delete(self._redis_key(tenant_id, agent_id, session_id))
+                await client.delete(
+                    self._redis_key(tenant_id, agent_id, session_id),
+                    self._redis_key(tenant_id, agent_id, thread_scope),
+                    f"crossx:thread:{tenant_id}:{thread_scope}",
+                )
             except Exception:
                 pass
 

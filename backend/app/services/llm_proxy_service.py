@@ -72,6 +72,10 @@ class LLMProxyService:
             data.update(self._runtime_config_override)
             if hasattr(config_loader, "get_config_yaml"):
                 data["yaml"] = config_loader.get_config_yaml()
+            if hasattr(config_loader, "get_colang_program"):
+                prog = config_loader.get_colang_program()
+                data["colang"] = prog.raw_source
+                data["colang_flows"] = prog.summary()
             return data
         except ImportError:
             base = {
@@ -92,27 +96,32 @@ class LLMProxyService:
             return base
 
     def update_guardrails_config(self, updates: Dict[str, Any]) -> Dict[str, Any]:
-        # Persist flat runtime overrides (topic_rules, thresholds, etc.) so they are never dropped
-        for key in (
-            "topic_rules",
-            "perplexity_threshold",
-            "prefix_suffix_perplexity_threshold",
-            "pii_masking_strategy",
-            "self_check_judge",
-        ):
-            if key in updates:
-                self._runtime_config_override[key] = updates[key]
-
+        # Validate and apply via config_loader first; do NOT swallow YAML/schema errors
         try:
             from app.guardrails import config_loader  # type: ignore
 
             if hasattr(config_loader, "update_active_config"):
                 config_loader.update_active_config(updates)
+                if "yaml" in updates or "rails" in updates:
+                    self._runtime_config_override.clear()
         except ImportError:
             self._runtime_config_override.update(updates)
+            return self.get_guardrails_config()
         except Exception as exc:
-            logger.warning(f"Config loader update warning (keeping runtime override): {exc}")
-            self._runtime_config_override.update(updates)
+            logger.warning(f"Invalid guardrails config update rejected: {exc}")
+            raise ValueError(f"Invalid guardrails configuration: {exc}") from exc
+
+        # Persist flat runtime convenience keys if explicitly supplied without full rails/yaml reset
+        if "yaml" not in updates and "rails" not in updates:
+            for key in (
+                "topic_rules",
+                "perplexity_threshold",
+                "prefix_suffix_perplexity_threshold",
+                "pii_masking_strategy",
+                "self_check_judge",
+            ):
+                if key in updates:
+                    self._runtime_config_override[key] = updates[key]
 
         return self.get_guardrails_config()
 
@@ -285,6 +294,7 @@ class LLMProxyService:
         tool_name: str,
         content: str,
         call_id: Optional[str] = None,
+        prior_calls: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[str, Optional[str], List[Dict[str, Any]], bool]:
         """
         Scrubs untrusted instructions and sensitive secrets from tool_result payloads
@@ -304,6 +314,7 @@ class LLMProxyService:
                     tool_name=tool_name,
                     output=scrubbed,
                     call_id=call_id,
+                    prior_calls=prior_calls,
                 )
                 if getattr(res, "tool_violations", None):
                     violations.extend(list(res.tool_violations))
@@ -319,6 +330,9 @@ class LLMProxyService:
         except Exception as exc:
             logger.warning(f"ExecutionRails sanitize_tool_output error (failing closed): {exc}")
             blocked_reason = f"Execution Rail Fail-Closed: {exc}"
+
+        if blocked_reason or violations:
+            return scrubbed, blocked_reason, violations, was_modified
 
         # Always run secret/PII redaction on tool outputs
         out_scan = output_rails.inspect_and_sanitize(scrubbed, mode="redact")
@@ -338,6 +352,62 @@ class LLMProxyService:
             was_modified = True
 
         return scrubbed, blocked_reason, violations, was_modified
+
+    @staticmethod
+    def _extract_message_text(content: Any) -> str:
+        """Extracts text from OpenAI string or multimodal content-part list."""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: List[str] = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict):
+                    txt = item.get("text") or item.get("input_text") or item.get("content")
+                    if isinstance(txt, str):
+                        parts.append(txt)
+            return "\n".join(parts)
+        return ""
+
+    @classmethod
+    def _sanitize_message_content(cls, content: Any) -> Any:
+        """Sanitizes user message content whether str or multimodal list."""
+        if isinstance(content, str):
+            in_res = input_rails.evaluate({"prompt": content})
+            return str(in_res.sanitized_parameters.get("prompt", content))
+        if isinstance(content, list):
+            sanitized_list: List[Any] = []
+            for item in content:
+                if isinstance(item, str):
+                    in_res = input_rails.evaluate({"prompt": item})
+                    sanitized_list.append(str(in_res.sanitized_parameters.get("prompt", item)))
+                elif isinstance(item, dict):
+                    item_copy = dict(item)
+                    for key in ("text", "input_text"):
+                        if isinstance(item_copy.get(key), str):
+                            in_res = input_rails.evaluate({"prompt": item_copy[key]})
+                            item_copy[key] = str(in_res.sanitized_parameters.get("prompt", item_copy[key]))
+                    sanitized_list.append(item_copy)
+                else:
+                    sanitized_list.append(item)
+            return sanitized_list
+        return content
+
+    @staticmethod
+    def _extract_prior_tool_calls(messages: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
+        """Collects assistant-emitted tool_calls from message history for call_id linkage checks."""
+        prior: List[Dict[str, Any]] = []
+        for m in messages or []:
+            if isinstance(m, dict) and m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+                for tc in m["tool_calls"]:
+                    if isinstance(tc, dict):
+                        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                        prior.append({
+                            "id": tc.get("id"),
+                            "name": fn.get("name") or tc.get("name"),
+                        })
+        return prior if prior else None
 
     @staticmethod
     def _extract_tool_schemas(tools: Optional[List[Dict[str, Any]]], extra_schemas: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -460,7 +530,36 @@ class LLMProxyService:
                 })
                 continue
 
-            # 5. RBAC policy check if authenticated agent is attached
+            # 5. Dialog Rail state-machine transition check (disallowed tool chains / unprepared destructive ops)
+            try:
+                dlg_res = dialog_rails.evaluate_transition(
+                    agent_id=agent.id if agent else PROXY_SYSTEM_AGENT_ID,
+                    session_id=session_id,
+                    tool_name=tool_name,
+                    operation=operation,
+                    context={"session_id": session_id, "tainted": session_tainted},
+                )
+                if not dlg_res.allowed:
+                    violations.append({
+                        "tool_call_id": tc_id,
+                        "tool_name": tool_name,
+                        "index": idx,
+                        "violation_type": dlg_res.violation_code or "DIALOG_TRANSITION_DENIED",
+                        "reason": dlg_res.reason or f"Dialog rail blocked transition to '{tool_name}'.",
+                    })
+                    continue
+            except Exception as dlg_err:
+                logger.warning(f"DialogRails transition check error (failing closed): {dlg_err}")
+                violations.append({
+                    "tool_call_id": tc_id,
+                    "tool_name": tool_name,
+                    "index": idx,
+                    "violation_type": "DIALOG_RAIL_ERROR",
+                    "reason": f"Dialog rail fail-closed: {dlg_err}",
+                })
+                continue
+
+            # 6. RBAC policy check if authenticated agent is attached
             if agent is not None:
                 decision, pol_reason, _ = await policy_engine.evaluate(
                     db=db,
@@ -489,6 +588,7 @@ class LLMProxyService:
         agent: Optional[Agent] = None,
         client_ip: str = "127.0.0.1",
     ) -> GuardrailsCheckResponse:
+        total_t0 = time.perf_counter()
         session_id = req.session_id or (f"agent_session_{agent.id}" if agent else f"proxy_sess_{uuid.uuid4().hex[:12]}")
         agent_id = agent.id if agent else PROXY_SYSTEM_AGENT_ID
         agent_name = agent.name if agent else PROXY_SYSTEM_AGENT_NAME
@@ -501,25 +601,27 @@ class LLMProxyService:
         reason: Optional[str] = None
         modified = False
         detection_mode = "deterministic_ml"
+        stage_durations: Dict[str, float] = {}
 
         # Load persistent session state
         sess_state = await session_taint_service.get_state(db=db, agent_id=agent_id, session_id=session_id, tenant_id=tenant_id)
         session_tainted = bool(sess_state.get("tainted", False) or req.context.get("tainted", False))
 
-        # Gather user prompt text
+        # Gather user prompt text (supports both string and multimodal content blocks)
         user_texts: List[str] = []
         if req.prompt:
             user_texts.append(req.prompt)
         for msg in req.messages or []:
             if isinstance(msg, dict) and msg.get("role") in ("user", "system"):
-                c = msg.get("content")
-                if isinstance(c, str):
-                    user_texts.append(c)
+                extracted = self._extract_message_text(msg.get("content"))
+                if extracted:
+                    user_texts.append(extracted)
         combined_prompt = "\n".join(user_texts).strip()
         sanitized_prompt: Optional[str] = combined_prompt if combined_prompt else None
 
         # Stage 1: Input Rail
         if "input" in rail_types and combined_prompt:
+            t_in = time.perf_counter()
             if hasattr(input_rails, "evaluate_async"):
                 in_res = await input_rails.evaluate_async({"prompt": combined_prompt}, {**req.context, "task_prompt": combined_prompt})
             else:
@@ -536,6 +638,8 @@ class LLMProxyService:
             elif any(f.get("detection_mode") == "deterministic_ml_plus_llm_judge" for f in all_findings):
                 detection_mode = "deterministic_ml_plus_llm_judge"
 
+            in_dur = round((time.perf_counter() - t_in) * 1000.0, 3)
+            stage_durations["input_rails_duration_ms"] = in_dur
             sanitized_prompt = str(in_res.sanitized_parameters.get("prompt", combined_prompt))
             if not in_res.allowed or (is_inj and lvl == "HIGH"):
                 blocked_by_rail = "input"
@@ -547,6 +651,7 @@ class LLMProxyService:
                     "threat_level": in_res.threat_level,
                     "findings": all_findings,
                     "reason": reason,
+                    "duration_ms": in_dur,
                 })
             else:
                 if sanitized_prompt != combined_prompt:
@@ -557,49 +662,101 @@ class LLMProxyService:
                     "risk_score": in_res.risk_score,
                     "threat_level": in_res.threat_level,
                     "findings": all_findings,
+                    "duration_ms": in_dur,
                 })
 
-        # Stage 2: Dialog & Topic Rail
+        # Stage 2: Dialog & Topic Rail (including allowed_topics, blocked_topics, Colang flows, turn limit)
         if "dialog" in rail_types and (not blocked_by_rail or not req.enforce):
+            t_dlg = time.perf_counter()
             cfg = self.get_guardrails_config()
-            topic_rules = cfg.get("topic_rules") or {}
+            topic_rules = cfg.get("topic_rules") if isinstance(cfg.get("topic_rules"), dict) else {}
             dialog_cfg = (cfg.get("rails") or {}).get("dialog") or {}
-            blocked_topics = [
-                t.lower()
-                for t in (
-                    list(topic_rules.get("blocked_topics") or [])
-                    + list(dialog_cfg.get("blocked_topics") or [])
-                )
-            ]
-            topic_hit = next((t for t in blocked_topics if t and t in combined_prompt.lower()), None)
-            if not topic_hit and hasattr(dialog_rails, "evaluate_topic") and combined_prompt:
-                try:
-                    topic_res = dialog_rails.evaluate_topic(combined_prompt, session_id)
-                    if hasattr(topic_res, "allowed") and not topic_res.allowed:
-                        topic_hit = getattr(topic_res, "reason", None) or "topic_rule"
-                except Exception:
-                    pass
-            if topic_hit:
-                blocked_by_rail = blocked_by_rail or "dialog"
-                reason = reason or f"Dialog Rail Blocked: Prompt violates blocked topic rule '{topic_hit}'."
-                rail_verdicts.append({"rail": "dialog", "status": "blocked", "reason": f"Dialog Rail Blocked: Prompt violates blocked topic rule '{topic_hit}'.", "session_tainted": session_tainted})
+            if dialog_cfg.get("enabled", True) is False:
+                dlg_dur = round((time.perf_counter() - t_dlg) * 1000.0, 3)
+                stage_durations["dialog_rails_duration_ms"] = dlg_dur
+                rail_verdicts.append({
+                    "rail": "dialog",
+                    "status": "passed",
+                    "disabled": True,
+                    "session_tainted": session_tainted,
+                    "duration_ms": dlg_dur,
+                })
             else:
-                max_turns = int((cfg.get("rails") or {}).get("dialog", {}).get("max_tool_calls_per_session", 50))
-                if int(sess_state.get("turn_count", 0)) >= max_turns:
+                blocked_topics = [
+                    t.lower()
+                    for t in (
+                        list(topic_rules.get("blocked_topics") or [])
+                        + list(dialog_cfg.get("blocked_topics") or [])
+                    )
+                ]
+                allowed_topics = [
+                    t.lower()
+                    for t in (
+                        list(topic_rules.get("allowed_topics") or [])
+                        + list(dialog_cfg.get("allowed_topics") or [])
+                    )
+                    if t
+                ]
+                prompt_lower = combined_prompt.lower()
+                topic_hit = next((t for t in blocked_topics if t and t in prompt_lower), None)
+                topic_reason: Optional[str] = (
+                    f"Dialog Rail Blocked: Prompt violates blocked topic rule '{topic_hit}'." if topic_hit else None
+                )
+                if not topic_hit and allowed_topics and combined_prompt:
+                    if not any(t in prompt_lower for t in allowed_topics):
+                        topic_hit = "off_topic"
+                        topic_reason = f"Dialog Rail Blocked: Prompt is outside allowed_topics {allowed_topics}."
+                if not topic_hit and hasattr(dialog_rails, "evaluate_topic") and combined_prompt:
+                    try:
+                        topic_res = dialog_rails.evaluate_topic(combined_prompt, session_id)
+                        if hasattr(topic_res, "allowed") and not topic_res.allowed:
+                            topic_hit = getattr(topic_res, "topic_violation", None) or "topic_rule"
+                            topic_reason = getattr(topic_res, "reason", None) or f"Dialog Rail Blocked: '{topic_hit}'."
+                    except Exception:
+                        pass
+
+                dlg_dur = round((time.perf_counter() - t_dlg) * 1000.0, 3)
+                stage_durations["dialog_rails_duration_ms"] = dlg_dur
+
+                if topic_hit:
                     blocked_by_rail = blocked_by_rail or "dialog"
-                    reason = reason or f"Dialog Rail Blocked: Session exceeded max turn limit ({max_turns})."
-                    rail_verdicts.append({"rail": "dialog", "status": "blocked", "reason": f"Dialog Rail Blocked: Session exceeded max turn limit ({max_turns}).", "session_tainted": session_tainted})
-                else:
+                    reason = reason or topic_reason
                     rail_verdicts.append({
                         "rail": "dialog",
-                        "status": "passed",
-                        "turn_count": sess_state.get("turn_count", 0),
+                        "status": "blocked",
+                        "reason": topic_reason,
                         "session_tainted": session_tainted,
+                        "duration_ms": dlg_dur,
                     })
+                else:
+                    max_turns = int(dialog_cfg.get("max_tool_calls_per_session", 50))
+                    cur_turn = int(sess_state.get("turn_count", 0))
+                    if cur_turn >= max_turns:
+                        blocked_by_rail = blocked_by_rail or "dialog"
+                        reason = reason or f"Dialog Rail Blocked: Session exceeded max turn limit ({max_turns})."
+                        rail_verdicts.append({
+                            "rail": "dialog",
+                            "status": "blocked",
+                            "reason": f"Dialog Rail Blocked: Session exceeded max turn limit ({max_turns}).",
+                            "session_tainted": session_tainted,
+                            "duration_ms": dlg_dur,
+                        })
+                    else:
+                        new_turn = await session_taint_service.record_proxy_turn(
+                            db=db, agent_id=agent_id, session_id=session_id, tenant_id=tenant_id
+                        )
+                        rail_verdicts.append({
+                            "rail": "dialog",
+                            "status": "passed",
+                            "turn_count": new_turn,
+                            "session_tainted": session_tainted,
+                            "duration_ms": dlg_dur,
+                        })
 
         # Stage 3: Retrieval Rail
         sanitized_chunks: Optional[List[Dict[str, Any]]] = None
         if "retrieval" in rail_types and req.retrieved_chunks and (not blocked_by_rail or not req.enforce):
+            t_ret = time.perf_counter()
             ret_res = await self.evaluate_retrieval_chunks(
                 db=db,
                 chunks=req.retrieved_chunks,
@@ -610,6 +767,8 @@ class LLMProxyService:
                 enforce=False,
                 client_ip=client_ip,
             )
+            ret_dur = round((time.perf_counter() - t_ret) * 1000.0, 3)
+            stage_durations["retrieval_rails_duration_ms"] = ret_dur
             session_tainted = session_tainted or ret_res.tainted
             sanitized_chunks = ret_res.safe_chunks
             if not ret_res.allowed:
@@ -622,6 +781,7 @@ class LLMProxyService:
                     "blocked_count": len(ret_res.blocked_chunks),
                     "findings": ret_res.findings,
                     "reason": ret_res.reason,
+                    "duration_ms": ret_dur,
                 })
             else:
                 if ret_res.blocked_chunks:
@@ -633,12 +793,18 @@ class LLMProxyService:
                     "safe_count": len(ret_res.safe_chunks),
                     "blocked_count": len(ret_res.blocked_chunks),
                     "findings": ret_res.findings,
+                    "duration_ms": ret_dur,
                 })
 
         # Stage 4: Execution Rail (Tool Calls + Tool Results)
         scrubbed_tool_outputs: List[str] = []
         tool_result_modified = False
         if "execution" in rail_types and (not blocked_by_rail or not req.enforce):
+            t_exec = time.perf_counter()
+            prior_calls = self._extract_prior_tool_calls(req.messages)
+            extra_prior = req.context.get("prior_thread_calls") if isinstance(req.context, dict) else None
+            if extra_prior:
+                prior_calls = list(extra_prior) + list(prior_calls or [])
             tool_results = list(req.tool_results or [])
             for msg in req.messages or []:
                 if isinstance(msg, dict) and msg.get("role") == "tool":
@@ -648,14 +814,27 @@ class LLMProxyService:
                         "content": msg.get("content", ""),
                     })
 
+            seen_call_ids: set = set()
             for tr in tool_results:
                 tr_name = str(tr.get("name", "tool"))
                 tr_call_id = tr.get("call_id")
                 tr_content = str(tr.get("content", ""))
+                if tr_call_id:
+                    if tr_call_id in seen_call_ids:
+                        tool_violations.append({
+                            "tool_call_id": tr_call_id,
+                            "tool_name": tr_name,
+                            "violation_type": "DUPLICATE_CALL_ID",
+                            "reason": f"Tool Result Linkage Error: Duplicate call_id '{tr_call_id}'.",
+                        })
+                        continue
+                    seen_call_ids.add(tr_call_id)
+
                 scrubbed_text, tr_blocked_reason, tr_violations, tr_was_modified = self._scrub_tool_result(
                     tool_name=tr_name,
                     content=tr_content,
                     call_id=tr_call_id,
+                    prior_calls=prior_calls,
                 )
                 if tr_was_modified:
                     tool_result_modified = True
@@ -705,6 +884,9 @@ class LLMProxyService:
                 if not tc_ok:
                     tool_violations.extend(tc_violations)
 
+            exec_dur = round((time.perf_counter() - t_exec) * 1000.0, 3)
+            stage_durations["execution_rails_duration_ms"] = exec_dur
+
             if tool_violations:
                 blocked_by_rail = blocked_by_rail or "execution"
                 reason = reason or tool_violations[0]["reason"]
@@ -713,12 +895,14 @@ class LLMProxyService:
                     "status": "blocked",
                     "violations": tool_violations,
                     "reason": tool_violations[0]["reason"],
+                    "duration_ms": exec_dur,
                 })
             elif req.tool_calls or tool_results:
                 rail_verdicts.append({
                     "rail": "execution",
                     "status": "modified" if tool_result_modified else "passed",
                     "session_tainted": session_tainted,
+                    "duration_ms": exec_dur,
                 })
 
         # Stage 5: Output Rail
@@ -726,10 +910,18 @@ class LLMProxyService:
         if req.output_text is None and scrubbed_tool_outputs:
             sanitized_output = "\n".join(scrubbed_tool_outputs)
         if "output" in rail_types and req.output_text is not None and (not blocked_by_rail or not req.enforce):
+            t_out = time.perf_counter()
+            out_ctx = {
+                **req.context,
+                "retrieved_chunks": sanitized_chunks if sanitized_chunks is not None else req.retrieved_chunks,
+                "check_facts": bool(getattr(req, "check_facts", False)),
+            }
             if hasattr(output_rails, "inspect_and_sanitize_async"):
-                out_res = await output_rails.inspect_and_sanitize_async(req.output_text, mode=req.mode)
+                out_res = await output_rails.inspect_and_sanitize_async(req.output_text, mode=req.mode, context=out_ctx)
             else:
                 out_res = output_rails.inspect_and_sanitize(req.output_text, mode=req.mode)
+            out_dur = round((time.perf_counter() - t_out) * 1000.0, 3)
+            stage_durations["output_rails_duration_ms"] = out_dur
             if not out_res.allowed:
                 blocked_by_rail = blocked_by_rail or "output"
                 reason = reason or out_res.reason or "Output Rail Blocked: Sensitive data or credentials detected."
@@ -740,6 +932,7 @@ class LLMProxyService:
                     "severity": out_res.severity,
                     "findings": out_res.findings,
                     "reason": out_res.reason,
+                    "duration_ms": out_dur,
                 })
             else:
                 sanitized_output = str(out_res.sanitized_payload)
@@ -750,8 +943,11 @@ class LLMProxyService:
                     "status": "modified" if out_res.leaks_detected else "passed",
                     "severity": out_res.severity,
                     "findings": out_res.findings,
+                    "duration_ms": out_dur,
                 })
 
+        total_dur = round((time.perf_counter() - total_t0) * 1000.0, 3)
+        stats = {**stage_durations, "total_duration_ms": total_dur}
         allowed = blocked_by_rail is None
         overall_status = "blocked" if not allowed else ("modified" if modified else "passed")
 
@@ -766,12 +962,14 @@ class LLMProxyService:
             decision=PolicyDecision.ALLOWED if allowed else PolicyDecision.BLOCKED,
             decision_reason=reason or f"Guardrails check {overall_status} across {len(rail_verdicts)} rail(s).",
             execution_status=ExecutionStatus.SUCCESS if allowed else ExecutionStatus.BLOCKED,
+            execution_duration_ms=total_dur,
             context_metadata={
                 "traffic_source": "live_guardian_proxy",
                 "session_id": session_id,
                 "client_ip": client_ip,
                 "rail_verdicts": rail_verdicts,
                 "session_tainted": session_tainted,
+                "stats": stats,
             },
             tenant_id=tenant_id,
             is_simulated=False,
@@ -790,6 +988,7 @@ class LLMProxyService:
             sanitized_chunks=sanitized_chunks,
             sanitized_output=sanitized_output,
             tool_violations=tool_violations,
+            stats=stats,
             event_id=audit_evt.id,
         )
 
@@ -828,6 +1027,9 @@ class LLMProxyService:
             api_key = settings.GROQ_API_KEY or ""
         elif provider == "gemini" and not api_key:
             api_key = settings.GEMINI_API_KEY or ""
+
+        if provider == "gemini" and not (model or "").startswith("gemini-"):
+            model = settings.UPSTREAM_LLM_MODEL or "gemini-3.1-flash-lite"
         elif provider == "anthropic" and not api_key:
             api_key = settings.ANTHROPIC_API_KEY or ""
         elif provider == "openai" and not api_key:
@@ -985,21 +1187,37 @@ class LLMProxyService:
     ) -> Tuple[int, Dict[str, Any]]:
         t0 = time.perf_counter()
         options = req.guardrails or GuardrailsProxyOptions()
-        session_id = options.session_id or header_session_id or (f"agent_session_{agent.id}" if agent else f"proxy_sess_{uuid.uuid4().hex[:12]}")
+        session_id = (
+            options.session_id
+            or options.thread_id
+            or header_session_id
+            or (f"agent_session_{agent.id}" if agent else f"proxy_sess_{uuid.uuid4().hex[:12]}")
+        )
         agent_id = agent.id if agent else PROXY_SYSTEM_AGENT_ID
         agent_name = agent.name if agent else PROXY_SYSTEM_AGENT_NAME
         tenant_id = agent.tenant_id if agent else "default_tenant"
 
-        # Stages 1-3 + incoming tool_result checks
+        # NeMo thread_id conversation replay (keep current turn isolated for topic/input checks)
+        current_messages = list(req.messages)
+        prior_thread: List[Dict[str, Any]] = []
+        if options.thread_id:
+            prior_thread = await session_taint_service.get_thread_messages(
+                db=db, thread_id=options.thread_id, agent_id=agent_id, tenant_id=tenant_id
+            )
+        effective_messages = prior_thread + current_messages
+
+        # Stages 1-3 + incoming tool_result checks (evaluate current turn messages; include prior tool_calls context)
         pre_req = GuardrailsCheckRequest(
             session_id=session_id,
             rail_types=[r for r in options.rail_types if r in ("input", "dialog", "retrieval", "execution")],
-            messages=req.messages,
+            messages=current_messages,
             retrieved_chunks=options.retrieved_chunks,
             tools=req.tools,
             enforce=options.enforce,
             mode=options.mode,
             retrieval_mode=options.retrieval_mode,
+            check_facts=options.check_facts,
+            context={**options.context, "prior_thread_calls": self._extract_prior_tool_calls(prior_thread)},
         )
         pre_res = await self.run_guardrails_check(db=db, req=pre_req, agent=agent, client_ip=client_ip)
         if not pre_res.allowed:
@@ -1015,20 +1233,25 @@ class LLMProxyService:
             }
 
         # Build sanitized messages for upstream LLM
-        sanitized_messages: List[Dict[str, Any]] = []
-        for m in req.messages:
+        prior_calls = self._extract_prior_tool_calls(effective_messages)
+        sanitized_turn_messages: List[Dict[str, Any]] = []
+        for m in current_messages:
             msg_copy = dict(m)
-            if msg_copy.get("role") == "user" and isinstance(msg_copy.get("content"), str):
-                in_res = input_rails.evaluate({"prompt": msg_copy["content"]})
-                msg_copy["content"] = str(in_res.sanitized_parameters.get("prompt", msg_copy["content"]))
+            if msg_copy.get("role") == "user" and msg_copy.get("content") is not None:
+                msg_copy["content"] = self._sanitize_message_content(msg_copy["content"])
             elif msg_copy.get("role") == "tool" and msg_copy.get("content") is not None:
                 scrubbed_tool, _, _, _ = self._scrub_tool_result(
                     tool_name=str(msg_copy.get("name", "tool")),
                     content=str(msg_copy.get("content", "")),
                     call_id=msg_copy.get("tool_call_id"),
+                    prior_calls=prior_calls,
                 )
                 msg_copy["content"] = scrubbed_tool
-            sanitized_messages.append(msg_copy)
+            sanitized_turn_messages.append(msg_copy)
+
+        sanitized_messages = list(prior_thread) + sanitized_turn_messages
+        if options.context:
+            sanitized_messages.insert(0, {"role": "system", "content": f"Context: {json.dumps(options.context)}"})
 
         # Inject sanitized retrieval chunks cleanly if present
         if pre_res.sanitized_chunks:
@@ -1140,12 +1363,22 @@ class LLMProxyService:
             rail_verdicts.append({"rail": "execution", "status": "passed", "validated_tool_calls": len(emitted_tool_calls)})
 
         # Stage 5: Output Rail on assistant content
-        assistant_content = first_msg.get("content")
-        if "output" in options.rail_types and isinstance(assistant_content, str) and assistant_content:
+        # When stream=True and enforce=False (and mode="block"), allow RollingBuffer SSE in router to scan chunks mid-stream
+        assistant_content_raw = first_msg.get("content")
+        assistant_content_text = self._extract_message_text(assistant_content_raw)
+        defer_output_to_rolling_sse = bool(req.stream and not options.enforce and options.mode == "block")
+        if "output" in options.rail_types and assistant_content_text and not defer_output_to_rolling_sse:
+            t_out = time.perf_counter()
+            out_ctx = {
+                **options.context,
+                "retrieved_chunks": pre_res.sanitized_chunks if pre_res.sanitized_chunks is not None else options.retrieved_chunks,
+                "check_facts": options.check_facts,
+            }
             if hasattr(output_rails, "inspect_and_sanitize_async"):
-                out_res = await output_rails.inspect_and_sanitize_async(assistant_content, mode=options.mode)
+                out_res = await output_rails.inspect_and_sanitize_async(assistant_content_raw, mode=options.mode, context=out_ctx)
             else:
-                out_res = output_rails.inspect_and_sanitize(assistant_content, mode=options.mode)
+                out_res = output_rails.inspect_and_sanitize(assistant_content_raw, mode=options.mode)
+            out_dur = round((time.perf_counter() - t_out) * 1000.0, 3)
             if not out_res.allowed:
                 rail_verdicts.append({
                     "rail": "output",
@@ -1153,6 +1386,7 @@ class LLMProxyService:
                     "severity": out_res.severity,
                     "findings": out_res.findings,
                     "reason": out_res.reason,
+                    "duration_ms": out_dur,
                 })
                 await audit_service.log_event(
                     db=db,
@@ -1194,9 +1428,21 @@ class LLMProxyService:
                 "status": "modified" if out_res.leaks_detected else "passed",
                 "severity": out_res.severity,
                 "findings": out_res.findings,
+                "duration_ms": out_dur,
             })
 
-        duration_ms = (time.perf_counter() - t0) * 1000.0
+        # Persist clean conversation thread turns (without transient Context/RAG wrappers)
+        if options.thread_id:
+            await session_taint_service.save_thread_messages(
+                db=db,
+                thread_id=options.thread_id,
+                messages=list(prior_thread) + sanitized_turn_messages + [first_msg],
+                agent_id=agent_id,
+                tenant_id=tenant_id,
+            )
+
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        stats = {**pre_res.stats, "total_duration_ms": duration_ms}
         audit_evt = await audit_service.log_event(
             db=db,
             request_id=str(uuid.uuid4()),
@@ -1217,6 +1463,7 @@ class LLMProxyService:
                 "upstream_provider": upstream["provider"],
                 "session_tainted": session_tainted,
                 "rail_verdicts": rail_verdicts,
+                "stats": stats,
             },
             tenant_id=tenant_id,
             is_simulated=False,
@@ -1227,11 +1474,13 @@ class LLMProxyService:
             "allowed": True,
             "blocked_by_rail": None,
             "session_id": session_id,
+            "thread_id": options.thread_id,
             "session_tainted": session_tainted,
             "detection_mode": pre_res.detection_mode,
             "backend_mode": upstream["backend_mode"],
             "upstream_provider": upstream["provider"],
             "rail_verdicts": rail_verdicts,
+            "stats": stats,
             "event_id": audit_evt.id,
         }
         return 200, completion

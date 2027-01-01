@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from app.guardrails.config_loader import OutputRailConfig, get_active_config
+from app.guardrails.content_safety import check_grounding_async
 
 logger = logging.getLogger("crossx.guardrails.output")
 
@@ -47,6 +48,7 @@ class OutputRails:
     API_SECRET_REGEX = re.compile(r"\b(?:sk-[a-zA-Z0-9_-]{24,}|ghp_[a-zA-Z0-9]{36}|agk_live_[a-zA-Z0-9_-]{32,}|xox[baprs]-[a-zA-Z0-9]{10,})\b")
     JWT_REGEX = re.compile(r"\beyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\b")
     CONFIDENTIAL_REGEX = re.compile(r"\b(STRICTLY CONFIDENTIAL|TOP SECRET|RESTRICTED CONFIDENTIAL|PROPRIETARY INTERNAL)\b", re.IGNORECASE)
+    XSS_OUTPUT_REGEX = re.compile(r"<\s*script\b[^>]*>[\s\S]*?<\s*/\s*script\s*>|\[[^\]]+\]\(\s*javascript\s*:[^)]+\)|href\s*=\s*['\"]?\s*javascript\s*:", re.IGNORECASE)
 
     @staticmethod
     def passes_luhn(card_number_str: str) -> bool:
@@ -78,6 +80,7 @@ class OutputRails:
         text: str,
         masking_strategy: str = "per_type",
         _value_registry: Optional[Dict[str, Dict[str, str]]] = None,
+        enforce_xss_check: Optional[bool] = None,
     ) -> Tuple[List[Dict[str, Any]], str]:
         """
         Scans a text string for sensitive patterns and produces findings + sanitized string.
@@ -129,7 +132,7 @@ class OutputRails:
                     "count": 1,
                     "sample": candidate[:4] + " **** **** " + candidate[-4:],
                 })
-        for c in set(valid_cards):
+        for c in dict.fromkeys(valid_cards):
             tok = self._per_value_token("CREDIT_CARD", c, reg) if masking_strategy == "per_value" else "[REDACTED_CREDIT_CARD]"
             sanitized = sanitized.replace(c, tok)
 
@@ -147,6 +150,20 @@ class OutputRails:
                 "severity": "HIGH",
                 "count": len(conf_matches),
             })
+            sanitized = self.CONFIDENTIAL_REGEX.sub("[REDACTED_CONFIDENTIAL_MARKER]", sanitized)
+
+        # 8. Markdown / HTML XSS Output Check (NeMo xss.yara parity)
+        xss_enabled = get_active_config().rails.output.enforce_xss_check if enforce_xss_check is None else enforce_xss_check
+        if xss_enabled:
+            xss_matches = self.XSS_OUTPUT_REGEX.findall(sanitized)
+            if xss_matches:
+                findings.append({
+                    "type": "OUTPUT_XSS_VECTOR",
+                    "description": "Executable Script / JavaScript URI XSS in Output",
+                    "severity": "HIGH",
+                    "count": len(xss_matches),
+                })
+                sanitized = self.XSS_OUTPUT_REGEX.sub("[REDACTED_XSS_VECTOR]", sanitized)
 
         return findings, sanitized
 
@@ -177,7 +194,12 @@ class OutputRails:
 
         def _traverse(obj: Any) -> Any:
             if isinstance(obj, str):
-                findings, sanitized = self.scan_string(obj, masking_strategy=strategy, _value_registry=value_registry)
+                findings, sanitized = self.scan_string(
+                    obj,
+                    masking_strategy=strategy,
+                    _value_registry=value_registry,
+                    enforce_xss_check=cfg.enforce_xss_check,
+                )
                 all_findings.extend(findings)
                 return sanitized
             elif isinstance(obj, dict):
@@ -232,7 +254,38 @@ class OutputRails:
         """
         cfg = config or get_active_config().rails.output
         res = self.inspect_and_sanitize(payload, mode=mode, masking_strategy=masking_strategy, config=cfg)
-        if not res.allowed or not cfg.self_check_enabled:
+        if not res.allowed:
+            return res
+
+        # Optional self_check_facts grounding check when retrieved_chunks are supplied
+        retrieved_chunks = (context or {}).get("retrieved_chunks")
+        if (
+            retrieved_chunks
+            and (cfg.fact_check.enabled or (context or {}).get("check_facts") is True)
+            and isinstance(res.sanitized_payload, str)
+        ):
+            fc = await check_grounding_async(
+                response_text=res.sanitized_payload,
+                retrieved_chunks=retrieved_chunks,
+                threshold=cfg.fact_check.threshold,
+                use_llm_judge=cfg.fact_check.use_llm_judge,
+            )
+            if not fc.grounded:
+                res.findings.append({
+                    "type": "FACT_CHECK_UNGROUNDED",
+                    "description": fc.reason or "Response not grounded in retrieved context",
+                    "severity": "MEDIUM",
+                    "accuracy": fc.accuracy_score,
+                    "count": 1,
+                })
+                if cfg.fact_check.block_ungrounded:
+                    res.allowed = False
+                    res.sanitized_payload = None
+                    res.severity = "HIGH"
+                    res.reason = fc.reason or "Output Rail Blocked: Ungrounded response failed self_check_facts."
+                    return res
+
+        if not cfg.self_check_enabled:
             return res
 
         api_key = (context or {}).get("judge_api_key") or os.environ.get("OPENAI_API_KEY") or os.environ.get("CROSSX_JUDGE_API_KEY")

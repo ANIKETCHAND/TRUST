@@ -13,6 +13,12 @@ from typing import Any, Dict, List, Literal, Optional, Union
 import yaml
 from pydantic import BaseModel, Field
 
+from app.guardrails.colang_flows import (
+    DEFAULT_FLOWS_PATH,
+    ColangProgram,
+    parse_colang,
+)
+
 logger = logging.getLogger("crossx.guardrails.config")
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "data" / "rails_config.yaml"
@@ -23,6 +29,36 @@ class ModelBindingConfig(BaseModel):
     engine: str = "openai"
     model: str = "gpt-4o-mini"
     enabled: bool = False
+
+
+class ContextBloatConfig(BaseModel):
+    enabled: bool = True
+    action: Literal["reject", "truncate", "warn"] = "reject"
+    max_chars: int = 32768
+    min_chars: int = 128
+    min_entropy: float = 2.0
+    max_run_ratio: float = 0.25
+    ngram_size: int = 3
+    max_repetition_ratio: float = 0.55
+
+
+class LanguageDetectorConfig(BaseModel):
+    enabled: bool = True
+    block_mixed_script_homoglyphs: bool = False
+    allowed_scripts: List[str] = Field(default_factory=list)
+
+
+class FactCheckConfig(BaseModel):
+    enabled: bool = False
+    use_llm_judge: bool = False
+    threshold: float = 0.25
+    block_ungrounded: bool = False
+
+
+class StreamingOutputConfig(BaseModel):
+    enabled: bool = True
+    chunk_size: int = 200
+    context_size: int = 50
 
 
 class PerplexityConfig(BaseModel):
@@ -46,11 +82,13 @@ class SelfCheckConfig(BaseModel):
 
 class InputRailConfig(BaseModel):
     enabled: bool = True
+    parallel: bool = False
     flows: List[str] = Field(
         default_factory=lambda: [
             "check jailbreak",
             "detect prompt injection",
             "perplexity and gibberish check",
+            "context bloat detection",
             "delimiter sanitization",
             "ml threat classification",
             "mask pii",
@@ -58,6 +96,8 @@ class InputRailConfig(BaseModel):
     )
     block_threshold: float = 40.0
     perplexity: PerplexityConfig = Field(default_factory=PerplexityConfig)
+    context_bloat: ContextBloatConfig = Field(default_factory=ContextBloatConfig)
+    language_detector: LanguageDetectorConfig = Field(default_factory=LanguageDetectorConfig)
     self_check: SelfCheckConfig = Field(default_factory=SelfCheckConfig)
 
 
@@ -83,6 +123,7 @@ class TopicRule(BaseModel):
 
 class DialogRailConfig(BaseModel):
     enabled: bool = True
+    colang_enabled: bool = True
     max_tool_calls_per_session: int = 50
     session_timeout_seconds: int = 900
     persistence_backend: str = "auto"  # "auto" (redis -> sqlite -> memory), "redis", "sqlite", "memory"
@@ -111,6 +152,7 @@ class DialogRailConfig(BaseModel):
     )
     topic_rules: List[TopicRule] = Field(default_factory=list)
     allowed_topics: List[str] = Field(default_factory=list)
+    blocked_topics: List[str] = Field(default_factory=list)
 
 
 class RetrievalRailConfig(BaseModel):
@@ -118,6 +160,7 @@ class RetrievalRailConfig(BaseModel):
     flows: List[str] = Field(
         default_factory=lambda: [
             "detect indirect prompt injection",
+            "context bloat detection",
             "verify source trust",
             "filter toxic or poisoned chunks",
             "scrub untrusted directives",
@@ -126,6 +169,9 @@ class RetrievalRailConfig(BaseModel):
     block_threshold: float = 40.0
     strip_injected_instructions: bool = True
     quarantine_poisoned_chunks: bool = True
+    context_bloat: ContextBloatConfig = Field(
+        default_factory=lambda: ContextBloatConfig(action="truncate", max_chars=24576)
+    )
     trusted_sources: List[str] = Field(
         default_factory=lambda: ["internal_kb", "verified_docs", "local_compliance", "postgres_tool"]
     )
@@ -136,10 +182,11 @@ class RetrievalRailConfig(BaseModel):
 
 class ExecutionRailConfig(BaseModel):
     enabled: bool = True
+    parallel: bool = False
     flows: List[str] = Field(
         default_factory=lambda: [
             "validate tool schema",
-            "inspect command sql ssrf payloads",
+            "inspect command sql ssrf ssti xss payloads",
             "scrub tool output instructions",
         ]
     )
@@ -150,22 +197,30 @@ class ExecutionRailConfig(BaseModel):
     enforce_ssrf_checks: bool = True
     enforce_sql_checks: bool = True
     enforce_command_injection_checks: bool = True
+    enforce_template_injection_checks: bool = True
+    enforce_xss_checks: bool = True
     tool_schemas: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
 
 
 class OutputRailConfig(BaseModel):
     enabled: bool = True
+    parallel: bool = False
     flows: List[str] = Field(
         default_factory=lambda: [
             "dlp secret scan",
             "pii redaction",
             "confidentiality marker check",
+            "xss output check",
+            "self check facts",
         ]
     )
     mode: Literal["block", "redact"] = "block"
     self_check_enabled: bool = False
     redact_pii: bool = True
     pii_masking_strategy: Literal["per_type", "per_value"] = "per_type"
+    enforce_xss_check: bool = True
+    fact_check: FactCheckConfig = Field(default_factory=FactCheckConfig)
+    streaming: StreamingOutputConfig = Field(default_factory=StreamingOutputConfig)
 
 
 class RailsStagesConfig(BaseModel):
@@ -188,10 +243,16 @@ class RailsConfigLoader:
     Loads, validates, and serves NeMo-style YAML/JSON guardrails configuration.
     """
 
-    def __init__(self, config_path: Optional[Union[str, Path]] = None):
+    def __init__(
+        self,
+        config_path: Optional[Union[str, Path]] = None,
+        flows_path: Optional[Union[str, Path]] = None,
+    ):
         env_path = os.environ.get("CROSSX_RAILS_CONFIG_PATH")
         self.config_path = Path(config_path or env_path or DEFAULT_CONFIG_PATH)
+        self.flows_path = Path(flows_path or DEFAULT_FLOWS_PATH)
         self._config: RailsConfig = self._load_initial()
+        self._colang_program: ColangProgram = self._load_initial_colang()
 
     def _load_initial(self) -> RailsConfig:
         if self.config_path.exists():
@@ -201,9 +262,25 @@ class RailsConfigLoader:
                 logger.warning(f"Failed to parse rails config at {self.config_path}: {exc}. Using safe defaults.")
         return RailsConfig()
 
+    def _load_initial_colang(self) -> ColangProgram:
+        if self.flows_path.exists():
+            try:
+                return parse_colang(self.flows_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                logger.warning(f"Failed to parse Colang flows at {self.flows_path}: {exc}.")
+        return ColangProgram()
+
     @property
     def config(self) -> RailsConfig:
         return self._config
+
+    @property
+    def colang_program(self) -> ColangProgram:
+        return self._colang_program
+
+    def load_colang(self, source: str) -> ColangProgram:
+        self._colang_program = parse_colang(source)
+        return self._colang_program
 
     def load_from_dict(self, data: Dict[str, Any]) -> RailsConfig:
         self._config = RailsConfig.model_validate(data or {})
@@ -247,8 +324,54 @@ class RailsConfigLoader:
         return self._config
 
     def update_config(self, partial: Dict[str, Any]) -> RailsConfig:
+        partial_copy = dict(partial or {})
+
+        # Support direct YAML or Colang updates from API/UI
+        if isinstance(partial_copy.get("colang"), str):
+            self.load_colang(partial_copy.pop("colang"))
+        if isinstance(partial_copy.get("yaml"), str):
+            return self.load_from_yaml(partial_copy["yaml"])
+
+        # Normalize flat convenience keys into structured RailsConfig paths
+        rails_patch: Dict[str, Any] = dict(partial_copy.pop("rails", {}) or {})
+        if isinstance(partial_copy.get("topic_rules"), dict):
+            tr = partial_copy.pop("topic_rules")
+            dialog_patch = dict(rails_patch.get("dialog", {}) or {})
+            if "allowed_topics" in tr:
+                dialog_patch["allowed_topics"] = list(tr["allowed_topics"] or [])
+            if "blocked_topics" in tr:
+                dialog_patch["blocked_topics"] = list(tr["blocked_topics"] or [])
+            rails_patch["dialog"] = dialog_patch
+        if "perplexity_threshold" in partial_copy:
+            val = float(partial_copy.pop("perplexity_threshold"))
+            in_patch = dict(rails_patch.get("input", {}) or {})
+            ppl_patch = dict(in_patch.get("perplexity", {}) or {})
+            ppl_patch["length_per_perplexity_threshold"] = val
+            in_patch["perplexity"] = ppl_patch
+            rails_patch["input"] = in_patch
+        if "prefix_suffix_perplexity_threshold" in partial_copy:
+            val = float(partial_copy.pop("prefix_suffix_perplexity_threshold"))
+            in_patch = dict(rails_patch.get("input", {}) or {})
+            ppl_patch = dict(in_patch.get("perplexity", {}) or {})
+            ppl_patch["prefix_suffix_perplexity_threshold"] = val
+            in_patch["perplexity"] = ppl_patch
+            rails_patch["input"] = in_patch
+        if "pii_masking_strategy" in partial_copy:
+            strat = partial_copy.pop("pii_masking_strategy")
+            out_patch = dict(rails_patch.get("output", {}) or {})
+            out_patch["pii_masking_strategy"] = strat
+            rails_patch["output"] = out_patch
+        if isinstance(partial_copy.get("self_check_judge"), dict):
+            sc = partial_copy.pop("self_check_judge")
+            in_patch = dict(rails_patch.get("input", {}) or {})
+            in_patch["self_check"] = {**(in_patch.get("self_check") or {}), **sc}
+            rails_patch["input"] = in_patch
+
+        if rails_patch:
+            partial_copy["rails"] = rails_patch
+
         current = self._config.model_dump()
-        merged = self._deep_merge(current, partial)
+        merged = self._deep_merge(current, partial_copy)
         return self.load_from_dict(merged)
 
     @staticmethod
@@ -340,3 +463,13 @@ def update_active_config(partial: Dict[str, Any]) -> RailsConfig:
 def get_config_yaml() -> str:
     """Serializes the active guardrails configuration to YAML."""
     return rails_config_loader.to_yaml()
+
+
+def get_colang_program() -> ColangProgram:
+    """Returns the currently active Colang declarative flow program."""
+    return rails_config_loader.colang_program
+
+
+def load_colang_flows(source: str) -> ColangProgram:
+    """Parses and activates Colang (.co) declarative flows."""
+    return rails_config_loader.load_colang(source)

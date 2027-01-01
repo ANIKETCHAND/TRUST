@@ -175,10 +175,12 @@ class Settings(BaseSettings):
             if self.DEBUG:
                 logger.warning("PRODUCTION NOTICE: DEBUG is enabled in production environment; disabling DEBUG.")
                 object.__setattr__(self, "DEBUG", False)
+        if self.GEMINI_API_KEY and not os.environ.get("GEMINI_API_KEY"):
+            os.environ["GEMINI_API_KEY"] = self.GEMINI_API_KEY
         return self
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(".env", str(Path(__file__).resolve().parent.parent.parent / ".env")),
         env_file_encoding="utf-8",
         case_sensitive=True,
         extra="allow"

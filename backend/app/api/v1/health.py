@@ -31,6 +31,12 @@ async def health_check():
     }
 
 
+@router.get("/healthz", tags=["System"])
+async def nemo_healthz():
+    """NeMo Server Parity: liveness probe."""
+    return {"status": "pass"}
+
+
 @router.get("/system/diagnostics", tags=["System"])
 async def system_diagnostics(db: AsyncSession = Depends(get_db)):
     """Runs live connectivity and operational health checks across all platform subsystems."""

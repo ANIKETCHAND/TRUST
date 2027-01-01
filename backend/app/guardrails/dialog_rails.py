@@ -19,7 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from app.guardrails.config_loader import DialogRailConfig, get_active_config
+from app.guardrails.colang_flows import evaluate_colang_program
+from app.guardrails.config_loader import DialogRailConfig, get_active_config, get_colang_program
 
 logger = logging.getLogger("crossx.guardrails.dialog")
 
@@ -360,6 +361,37 @@ class DialogRails:
             )
 
         lowered = text.lower()
+        for blocked_kw in cfg.blocked_topics:
+            if blocked_kw and blocked_kw.lower() in lowered:
+                return DialogRailResult(
+                    allowed=False,
+                    current_state="TOPIC_CHECK",
+                    next_state=f"BLOCKED_TOPIC:{blocked_kw}",
+                    transition=f"TOPIC_CHECK -> BLOCKED_TOPIC:{blocked_kw}",
+                    history_depth=depth,
+                    reason=f"Dialog Rail Topic Violation: Prompt violates blocked topic rule '{blocked_kw}'.",
+                    violation_code="BLOCKED_TOPIC",
+                    tainted=tainted,
+                    topic_violation=blocked_kw,
+                )
+
+        if cfg.colang_enabled:
+            colang_res = evaluate_colang_program(get_colang_program(), text)
+            if colang_res.get("blocked"):
+                flow_name = colang_res.get("matched_flow") or "colang_flow"
+                bot_refusal = colang_res.get("bot_response") or "Blocked by declarative Colang dialog flow."
+                return DialogRailResult(
+                    allowed=False,
+                    current_state="COLANG_FLOW",
+                    next_state=f"BLOCKED_FLOW:{flow_name}",
+                    transition=f"COLANG_FLOW -> BLOCKED_FLOW:{flow_name}",
+                    history_depth=depth,
+                    reason=f"Dialog Rail Colang Flow '{flow_name}': {bot_refusal}",
+                    violation_code="COLANG_FLOW_BLOCKED",
+                    tainted=tainted,
+                    topic_violation=flow_name,
+                )
+
         for rule in cfg.topic_rules:
             matched = False
             for pat in rule.patterns:

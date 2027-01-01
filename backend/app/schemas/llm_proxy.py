@@ -11,12 +11,17 @@ class RetrievedChunkInput(BaseModel):
 
 class GuardrailsProxyOptions(BaseModel):
     session_id: Optional[str] = None
+    thread_id: Optional[str] = None
     config_id: Optional[str] = None
+    config_ids: Optional[List[str]] = None
     rail_types: List[str] = Field(default_factory=lambda: ["input", "dialog", "retrieval", "execution", "output"])
     retrieved_chunks: Optional[List[Union[str, RetrievedChunkInput, Dict[str, Any]]]] = None
+    context: Dict[str, Any] = Field(default_factory=dict)
     enforce: bool = True
     mode: Literal["block", "redact"] = "block"
     retrieval_mode: Literal["omit", "block", "redact"] = "omit"
+    check_facts: bool = False
+    parallel: bool = False
     upstream_provider: Optional[str] = None
     upstream_base_url: Optional[str] = None
     upstream_model: Optional[str] = None
@@ -30,8 +35,10 @@ class ChatCompletionRequest(BaseModel):
     messages: List[Dict[str, Any]] = Field(..., min_length=1)
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Optional[Any] = None
+    parallel_tool_calls: Optional[bool] = None
     temperature: Optional[float] = 0.2
     max_tokens: Optional[int] = None
+    max_completion_tokens: Optional[int] = None
     stream: bool = False
     user: Optional[str] = None
     guardrails: Optional[GuardrailsProxyOptions] = None
@@ -50,6 +57,7 @@ class GuardrailsCheckRequest(BaseModel):
     enforce: bool = True
     mode: Literal["block", "redact"] = "block"
     retrieval_mode: Literal["omit", "block", "redact"] = "omit"
+    check_facts: bool = False
     context: Dict[str, Any] = Field(default_factory=dict)
 
 
@@ -66,7 +74,36 @@ class GuardrailsCheckResponse(BaseModel):
     sanitized_chunks: Optional[List[Dict[str, Any]]] = None
     sanitized_output: Optional[str] = None
     tool_violations: List[Dict[str, Any]] = Field(default_factory=list)
+    stats: Dict[str, Any] = Field(default_factory=dict)
     event_id: Optional[str] = None
+
+
+class NeMoChecksOptions(BaseModel):
+    config_ids: Optional[List[str]] = None
+    rail_types: Optional[List[str]] = None
+    thread_id: Optional[str] = None
+    context: Optional[Dict[str, Any]] = None
+
+
+class NeMoCheckRequest(BaseModel):
+    model: Optional[str] = "gpt-4o-mini"
+    messages: List[Dict[str, Any]] = Field(..., min_length=1)
+    tools: Optional[List[Dict[str, Any]]] = None
+    guardrails: Optional[NeMoChecksOptions] = None
+    session_id: Optional[str] = None
+    enforce: bool = False
+
+
+class NeMoCheckResponse(BaseModel):
+    status: Literal["passed", "modified", "blocked"]
+    content: str = ""
+    rail: Optional[str] = None
+    reason: Optional[str] = None
+    tool_violations: Optional[List[Dict[str, Any]]] = None
+    session_id: Optional[str] = None
+    session_tainted: bool = False
+    rail_verdicts: List[Dict[str, Any]] = Field(default_factory=list)
+    stats: Dict[str, Any] = Field(default_factory=dict)
 
 
 class RetrievalCheckRequest(BaseModel):

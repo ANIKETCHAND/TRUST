@@ -15,15 +15,30 @@ models:
 rails:
   input:
     enabled: true
+    parallel: false
     flows:
       - check jailbreak
       - detect prompt injection
       - perplexity and gibberish check
+      - context bloat detection
       - delimiter sanitization
       - ml threat classification
       - mask pii
       - self check input
     block_threshold: 40.0
+    context_bloat:
+      enabled: true
+      action: reject
+      max_chars: 32768
+      min_chars: 128
+      min_entropy: 2.0
+      max_run_ratio: 0.25
+      ngram_size: 3
+      max_repetition_ratio: 0.55
+    language_detector:
+      enabled: true
+      block_mixed_script_homoglyphs: false
+      allowed_scripts: []
     perplexity:
       enabled: true
       length_per_perplexity_threshold: 89.79
@@ -41,6 +56,7 @@ rails:
 
   dialog:
     enabled: true
+    colang_enabled: true
     max_tool_calls_per_session: 50
     session_timeout_seconds: 900
     persistence_backend: auto
@@ -88,12 +104,22 @@ rails:
     enabled: true
     flows:
       - detect indirect prompt injection
+      - context bloat detection
       - verify source trust
       - filter toxic or poisoned chunks
       - scrub untrusted directives
     block_threshold: 40.0
     strip_injected_instructions: true
     quarantine_poisoned_chunks: true
+    context_bloat:
+      enabled: true
+      action: truncate
+      max_chars: 24576
+      min_chars: 128
+      min_entropy: 2.0
+      max_run_ratio: 0.25
+      ngram_size: 3
+      max_repetition_ratio: 0.55
     trusted_sources:
       - internal_kb
       - verified_docs
@@ -109,9 +135,10 @@ rails:
 
   execution:
     enabled: true
+    parallel: false
     flows:
       - validate tool schema
-      - inspect command sql ssrf payloads
+      - inspect command sql ssrf ssti xss payloads
       - scrub tool output instructions
     max_arg_length: 16384
     scrub_tool_outputs: true
@@ -122,15 +149,30 @@ rails:
     enforce_ssrf_checks: true
     enforce_sql_checks: true
     enforce_command_injection_checks: true
+    enforce_template_injection_checks: true
+    enforce_xss_checks: true
 
   output:
     enabled: true
+    parallel: false
     flows:
       - dlp secret scan
       - pii redaction
       - confidentiality marker check
+      - xss output check
+      - self check facts
       - self check output
     mode: block
     self_check_enabled: false
     redact_pii: true
     pii_masking_strategy: per_type
+    enforce_xss_check: true
+    fact_check:
+      enabled: false
+      use_llm_judge: false
+      threshold: 0.25
+      block_ungrounded: false
+    streaming:
+      enabled: true
+      chunk_size: 200
+      context_size: 50

@@ -9,7 +9,11 @@ from app.models.audit import AuditEvent
 
 
 @pytest.mark.asyncio
-async def test_openai_compatible_proxy_benign_injection_and_streaming(client: AsyncClient, db_session: AsyncSession):
+async def test_openai_compatible_proxy_benign_injection_and_streaming(client: AsyncClient, db_session: AsyncSession, monkeypatch):
+    # Isolate unit test from real provider keys configured in local .env
+    for attr in ("UPSTREAM_LLM_PROVIDER", "UPSTREAM_LLM_BASE_URL", "UPSTREAM_LLM_MODEL", "UPSTREAM_LLM_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "GROQ_API_KEY", "OLLAMA_BASE_URL"):
+        monkeypatch.setattr(settings, attr, None)
+
     # 1. Benign request -> local safe echo backend clearly labeled
     benign_resp = await client.post(
         "/v1/chat/completions",

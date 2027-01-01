@@ -276,6 +276,8 @@ export const api = {
   // Live Guardian Proxy & 5-Stage Guardrails APIs
   checkGuardrails: (data: any) => apiClient.post<any>('/guardrails/check', data),
   checkGuardrailsRetrieval: (data: any) => apiClient.post<any>('/guardrails/retrieval', data),
+  proxyChatCompletions: (data: any) => apiClient.post<any>('/chat/completions', data),
+  resetGuardrailsSession: (sessionId: string) => apiClient.post<any>('/guardrails/session/reset', { session_id: sessionId }),
   getGuardrailsConfig: () => apiClient.get<any>('/guardrails/config'),
   updateGuardrailsConfig: (data: any) => apiClient.put<any>('/guardrails/config', data),
 };
