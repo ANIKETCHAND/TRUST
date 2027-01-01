@@ -7,10 +7,11 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-    "test": "node --experimental-strip-types tests/router.test.ts && node --experimental-strip-types tests/sparkbadge.test.ts && node --experimental-strip-types tests/uiconsistency.test.ts",
+    "test": "node --experimental-strip-types tests/router.test.ts && node --experimental-strip-types tests/sparkbadge.test.ts && node --experimental-strip-types tests/uiconsistency.test.ts && node --experimental-strip-types tests/api_and_auth.test.ts",
     "test:router": "node --experimental-strip-types tests/router.test.ts",
     "test:sparkbadge": "node --experimental-strip-types tests/sparkbadge.test.ts",
     "test:ui": "node --experimental-strip-types tests/uiconsistency.test.ts",
+    "test:api": "node --experimental-strip-types tests/api_and_auth.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {

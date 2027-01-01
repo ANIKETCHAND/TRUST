@@ -62,8 +62,12 @@ export const TopNavbar: React.FC = () => {
   // Theme switch state
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('ferrow-theme');
-      if (saved === 'dark' || saved === 'light') return saved;
+      try {
+        const saved = localStorage.getItem('ferrow-theme');
+        if (saved === 'dark' || saved === 'light') return saved;
+      } catch {
+        // ignore storage access errors in privacy mode
+      }
       return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
     }
     return 'light';

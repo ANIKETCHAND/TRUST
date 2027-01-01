@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, type ReactNode } from 'react';
 import { api } from '../services/api.client';
+import { tokenStorage } from '../utils/tokenStorage';
 
 export interface UserProfile {
   id: string;
@@ -22,16 +23,12 @@ const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<UserProfile | null>(null);
-  const [token, setToken] = useState<string | null>(() => {
-    return typeof window !== 'undefined'
-      ? localStorage.getItem('crossx_token') || localStorage.getItem('agenttrust_token') || localStorage.getItem('access_token')
-      : null;
-  });
+  const [token, setToken] = useState<string | null>(() => tokenStorage.get());
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
     async function loadUser() {
-      const storedToken = localStorage.getItem('crossx_token') || localStorage.getItem('agenttrust_token') || localStorage.getItem('access_token');
+      const storedToken = tokenStorage.get();
       if (!storedToken) {
         setIsLoading(false);
         return;
@@ -41,7 +38,6 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         setUser(profile);
       } catch (err) {
         console.warn('Failed to validate active session token:', err);
-        // Expired or invalid token
         api.logout();
         setToken(null);
         setUser(null);
@@ -54,17 +50,22 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const login = async (username: string, password: string) => {
     const res = await api.login({ username, password });
-    setToken(res.access_token);
+    if (!res?.access_token) {
+      api.logout();
+      setToken(null);
+      setUser(null);
+      throw new Error('Authentication failed: server did not return an access token.');
+    }
     try {
       const profile = await api.getCurrentUser();
+      setToken(res.access_token);
       setUser(profile);
-    } catch {
-      setUser({
-        id: 'session-user',
-        username,
-        role: 'admin',
-        tenant_id: 'default_tenant',
-      });
+    } catch (err) {
+      // Fail closed: never fabricate a privileged admin profile when session verification fails
+      api.logout();
+      setToken(null);
+      setUser(null);
+      throw err;
     }
   };
 

@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef, type ReactNode } from 'react';
 import { api } from '../services/api.client';
+import { ENV } from '../config/env';
 import { useRouter } from './RouterContext';
 
 export type PlatformTab =
@@ -39,6 +40,7 @@ export interface SecurityPlatformContextValue {
   triggerRefresh: () => void;
   triggerGlobalRefresh: () => void;
   health: any;
+  healthError: string | null;
   checkHealth: () => Promise<void>;
   isSidebarCollapsed: boolean;
   toggleSidebarCollapse: () => void;
@@ -56,9 +58,10 @@ const SecurityPlatformContext = createContext<SecurityPlatformContextValue | und
 export const SecurityPlatformProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const { activeTab, setActiveTab } = useRouter();
   const [isAutoPolling, setIsAutoPolling] = useState(true);
-  const [refreshInterval, setRefreshInterval] = useState(5000);
+  const [refreshInterval, setRefreshInterval] = useState<number>(ENV.POLL_INTERVAL_MS);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [health, setHealth] = useState<any>(null);
+  const [healthError, setHealthError] = useState<string | null>(null);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -119,13 +122,21 @@ export const SecurityPlatformProvider: React.FC<{ children: ReactNode }> = ({ ch
     try {
       const res = await api.getHealth();
       setHealth(res);
-    } catch (err) {
+      setHealthError(null);
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to query platform health';
+      setHealthError(msg);
       console.error('Failed to query platform health:', err);
     }
   }, []);
 
   useEffect(() => {
     checkHealth();
+    return () => {
+      if (scrollEndTimerRef.current) {
+        clearTimeout(scrollEndTimerRef.current);
+      }
+    };
   }, [checkHealth]);
 
   // Global keyboard shortcuts (Ctrl+B for sidebar, Ctrl+K for search)
@@ -169,6 +180,7 @@ export const SecurityPlatformProvider: React.FC<{ children: ReactNode }> = ({ ch
         triggerRefresh,
         triggerGlobalRefresh,
         health,
+        healthError,
         checkHealth,
         isSidebarCollapsed,
         toggleSidebarCollapse,

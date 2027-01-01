@@ -1,4 +1,5 @@
-import { ENV } from '../config/env';
+import { ENV } from '../config/env.ts';
+import { tokenStorage } from '../utils/tokenStorage.ts';
 
 export class ApiError extends Error {
   public statusCode: number;
@@ -12,38 +13,121 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
-  const url = `${ENV.API_BASE_URL}${endpoint}`;
-  const token = typeof window !== 'undefined' ? (localStorage.getItem('crossx_token') || localStorage.getItem('agenttrust_token') || localStorage.getItem('access_token')) : null;
-  const authHeader: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+interface RawRequestOptions {
+  fallbackErrorPrefix?: string;
+  skipAuth?: boolean;
+}
 
-  const headers = {
-    'Content-Type': 'application/json',
-    ...authHeader,
-    ...(options.headers || {}),
-  };
+function formatDetail(detail: unknown): { message?: string; details?: any } {
+  if (typeof detail === 'string' && detail.trim()) {
+    return { message: detail };
+  }
+  if (Array.isArray(detail) && detail.length > 0) {
+    const messages = detail
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object' && 'msg' in item) {
+          return String((item as { msg: unknown }).msg);
+        }
+        return JSON.stringify(item);
+      })
+      .filter(Boolean);
+    return {
+      message: messages.length > 0 ? messages.join('; ') : undefined,
+      details: detail,
+    };
+  }
+  return {};
+}
 
-  const response = await fetch(url, { ...options, headers });
-  if (!response.ok) {
-    let message = `HTTP ${response.status}: ${response.statusText}`;
-    let details: any = undefined;
+async function parseApiError(response: Response, fallbackPrefix?: string): Promise<ApiError> {
+  let message = fallbackPrefix
+    ? `${fallbackPrefix}: HTTP ${response.status}`
+    : `HTTP ${response.status}: ${response.statusText}`;
+  let details: any = undefined;
 
-    try {
-      const errJson = await response.json();
-      if (errJson.error && typeof errJson.error === 'object') {
-        message = errJson.error.message || message;
-        details = errJson.error.details;
-      } else {
-        message = errJson.detail || errJson.reason || errJson.error || message;
-      }
-    } catch {
-      // Use fallback message
+  try {
+    const errJson = await response.json();
+    if (errJson?.error && typeof errJson.error === 'object') {
+      message = errJson.error.message || message;
+      details = errJson.error.details;
+    } else if (errJson?.detail !== undefined) {
+      const formatted = formatDetail(errJson.detail);
+      if (formatted.message) message = formatted.message;
+      if (formatted.details !== undefined) details = formatted.details;
+    } else if (typeof errJson?.reason === 'string' && errJson.reason) {
+      message = errJson.reason;
+    } else if (typeof errJson?.error === 'string' && errJson.error) {
+      message = errJson.error;
     }
-
-    throw new ApiError(message, response.status, details);
+  } catch {
+    // Keep fallback message when body is non-JSON
   }
 
-  return response.json();
+  return new ApiError(message, response.status, details);
+}
+
+async function requestRaw(
+  endpoint: string,
+  options: RequestInit = {},
+  rawOptions: RawRequestOptions = {}
+): Promise<Response> {
+  const { fallbackErrorPrefix, skipAuth = false } = rawOptions;
+  const url = `${ENV.API_BASE_URL}${endpoint}`;
+  const token = skipAuth ? null : tokenStorage.get();
+  const authHeader: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+  const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
+
+  const headers: Record<string, string> = {
+    ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
+    ...authHeader,
+    ...((options.headers as Record<string, string>) || {}),
+  };
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, ENV.REQUEST_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(url, {
+      ...options,
+      headers,
+      signal: options.signal ?? controller.signal,
+    });
+    if (!response.ok) {
+      throw await parseApiError(response, fallbackErrorPrefix);
+    }
+    return response;
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    const isAbort =
+      (err instanceof Error || (typeof DOMException !== 'undefined' && err instanceof DOMException)) &&
+      err.name === 'AbortError';
+    if (timedOut) {
+      throw new ApiError(`Request timed out after ${ENV.REQUEST_TIMEOUT_MS}ms`, 408);
+    }
+    if (isAbort) {
+      throw new ApiError('Request was aborted', 0);
+    }
+    throw new ApiError(err instanceof Error ? err.message : 'Network request failed', 0);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+  const response = await requestRaw(endpoint, options);
+  if (response.status === 204 || response.headers.get('content-length') === '0') {
+    return undefined as T;
+  }
+  const text = await response.text();
+  if (!text) {
+    return undefined as T;
+  }
+  return JSON.parse(text) as T;
 }
 
 export const apiClient = {
@@ -75,48 +159,40 @@ export const apiClient = {
     request<T>(endpoint, { method: 'DELETE', headers }),
 };
 
-// Complete API interface
+// Unified API facade (re-uses requestRaw/apiClient to avoid duplication)
 export const api = {
   login: async (credentials: { username: string; password: string }) => {
-    const res = await fetch(`${ENV.API_BASE_URL}/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: credentials.username, password: credentials.password }),
-    });
-    if (!res.ok) {
-      let errorMsg = `Authentication failed: HTTP ${res.status}`;
-      try {
-        const errJson = await res.json();
-        errorMsg = errJson.detail || errorMsg;
-      } catch {}
-      throw new ApiError(errorMsg, res.status);
-    }
+    const res = await requestRaw(
+      '/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({ username: credentials.username, password: credentials.password }),
+      },
+      { fallbackErrorPrefix: 'Authentication failed', skipAuth: true }
+    );
     const data = await res.json();
-    if (data.access_token && typeof window !== 'undefined') {
-      localStorage.setItem('crossx_token', data.access_token);
-      localStorage.setItem('agenttrust_token', data.access_token);
-      localStorage.setItem('access_token', data.access_token);
+    if (data.access_token) {
+      tokenStorage.set(data.access_token);
     }
     return data;
   },
   getCurrentUser: () => apiClient.get<any>('/auth/me'),
   logout: () => {
-    if (typeof window !== 'undefined') {
-      localStorage.removeItem('crossx_token');
-      localStorage.removeItem('agenttrust_token');
-      localStorage.removeItem('access_token');
-    }
+    tokenStorage.clear();
   },
   getHealth: () => apiClient.get<any>('/health'),
   getOverviewStats: () => apiClient.get<any>('/overview/stats'),
-  listAgents: (status?: string) => apiClient.get<any[]>(`/agents${status ? `?status=${status}` : ''}`),
-  getAgent: (id: string) => apiClient.get<any>(`/agents/${id}`),
+  listAgents: (status?: string) =>
+    apiClient.get<any[]>(`/agents${status ? `?status=${encodeURIComponent(status)}` : ''}`),
+  getAgent: (id: string) => apiClient.get<any>(`/agents/${encodeURIComponent(id)}`),
   registerAgent: (data: any) => apiClient.post<any>('/agents', data),
-  updateAgent: (id: string, data: any) => apiClient.patch<any>(`/agents/${id}`, data),
-  revokeAgent: (id: string, reason: string) => apiClient.post<any>(`/agents/${id}/revoke`, { reason }),
+  updateAgent: (id: string, data: any) => apiClient.patch<any>(`/agents/${encodeURIComponent(id)}`, data),
+  revokeAgent: (id: string, reason: string) =>
+    apiClient.post<any>(`/agents/${encodeURIComponent(id)}/revoke`, { reason }),
   listTools: () => apiClient.get<any[]>('/tools'),
-  updateTool: (id: string, data: any) => apiClient.patch<any>(`/tools/${id}`, data),
-  listPermissions: (agentId?: string) => apiClient.get<any[]>(`/permissions${agentId ? `?agent_id=${agentId}` : ''}`),
+  updateTool: (id: string, data: any) => apiClient.patch<any>(`/tools/${encodeURIComponent(id)}`, data),
+  listPermissions: (agentId?: string) =>
+    apiClient.get<any[]>(`/permissions${agentId ? `?agent_id=${encodeURIComponent(agentId)}` : ''}`),
   createPermission: (data: any) => apiClient.post<any>('/permissions', data),
   grantPermission: (data: any) => apiClient.post<any>('/permissions', data),
   deactivatePermission: (id: string) => apiClient.delete<any>(`/permissions/${id}`),
@@ -216,20 +292,10 @@ export const api = {
   // Forensics & Reports
   getExecutiveSummary: (format: 'json' | 'html' = 'json') => apiClient.get<any>(`/reports/executive-summary?format=${format}`),
   exportIncidentReport: async (incidentId: string, format: 'html' | 'json' | 'csv' = 'html') => {
-    const token = typeof window !== 'undefined' ? (localStorage.getItem('crossx_token') || localStorage.getItem('agenttrust_token') || localStorage.getItem('access_token')) : null;
-    const authHeader: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
-    const res = await fetch(`${ENV.API_BASE_URL}/reports/incident/${encodeURIComponent(incidentId)}/export?format=${format}`, {
-      method: 'POST',
-      headers: { ...authHeader, 'Content-Type': 'application/json' },
-    });
-    if (!res.ok) {
-      let errDetail = `HTTP ${res.status}`;
-      try {
-        const j = await res.json();
-        errDetail = j.detail || errDetail;
-      } catch {}
-      throw new ApiError(errDetail, res.status);
-    }
+    const res = await requestRaw(
+      `/reports/incident/${encodeURIComponent(incidentId)}/export?format=${format}`,
+      { method: 'POST' }
+    );
     return format === 'json' ? res.json() : res.text();
   },
   getMitreMatrix: () => apiClient.get<any>('/reports/mitre-matrix'),
